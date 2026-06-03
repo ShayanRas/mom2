@@ -62,12 +62,14 @@ These were settled during brainstorming; recording the *why* so they aren't reli
    only as an *optional* self-healing fallback (see §8).
 
 2. **One persistent, warmed identity — NOT a fresh identity per lead.**
-   reCAPTCHA v3 rewards *established trust*, which lives in the browser cookie/profile. A fresh
-   identity per lead presents as an unknown client every time and scores **lower**. A single
-   warmed, cookied, real-Chrome profile is a high-trust repeat client. This faithfully mirrors
-   "one trusted human submitting their own leads from their own browser," which is the strongest
-   pattern *and* the simplest system. Per-lead fingerprint/IP rotation was explicitly considered
-   and rejected as both more complex and likely *lower*-scoring.
+   *Working hypothesis (reCAPTCHA v3 internals are undocumented; the canary validates this):* v3
+   rewards *established trust* carried in the browser cookie/profile, so a fresh identity per lead
+   presents as an unknown client every time and scores **lower**, while a single warmed, cookied,
+   real-Chrome profile is a high-trust repeat client. This also faithfully mirrors "one trusted
+   human submitting their own leads from their own browser," which is the simplest system. Per-lead
+   fingerprint/IP rotation was explicitly considered and rejected as both more complex and likely
+   *lower*-scoring. If the canary ever shows this hypothesis is wrong for this site, the pluggable
+   engine/identity design (decisions 4–5) lets us change course without rearchitecting.
 
 3. **Single home residential IP.** Matches the manual behavior, maximizes per-session trust.
    The one residual long-term risk (one client repeatedly submitting one form) is monitored by the
@@ -95,6 +97,18 @@ These were settled during brainstorming; recording the *why* so they aren't reli
    Therefore **individual real leads can never be confirmed** — per lead, this is "submit and
    trust." The canary (an address the operator owns, submitted alongside real traffic) is the
    *only* readable end-to-end probe. This is why the canary + auto-pause + alerting exist.
+   **Each canary run MUST use a fresh, unique address** (a catch-all domain → one inbox), because
+   the funnel almost certainly dedupes contacts by email: re-submitting the *same* canary address
+   would trigger a funnel email only on the *first* run and report false "missed" alarms forever
+   after. A fresh address per probe guarantees each check is a genuinely new contact.
+
+7. **v3 score-drop is SILENT — the canary is the only reliable detector.**
+   On a pure reCAPTCHA v3 page, a low score does **not** produce a visible challenge; the page
+   shows its normal thank-you state and the lead is discarded server-side. So `form_accepted`
+   (page-observed) is never proof of acceptance, and "a v2 challenge appeared" is **not** a
+   dependable trip-wire — it only fires if the site has a v2 fallback configured (a build-time
+   check, §10). The canary is the primary and authoritative health signal; everything else is
+   secondary.
 
 ---
 
@@ -158,11 +172,25 @@ LeadRecord {
 ### Ledger (SQLite) — tables (indicative)
 - `leads(email_norm PK, first_name, source_id, status, first_seen, last_attempt, attempts,
   last_outcome)`
-  - `status` ∈ {`pending`, `submitted`, `failed`, `skipped_no_consent`, `duplicate`}
+  - `status` ∈ {`pending`, `attempting`, `submitted`, `failed`, `needs_review`,
+    `skipped_no_consent`, `duplicate`}
   - `last_outcome` ∈ {`form_accepted`, `v2_challenge`, `error`, `paused`} (page-observed only)
 - `canary_runs(id PK, sent_at, probe_email, confirmed_at, status)`
+  - `probe_email` is **unique per run** (fresh catch-all address — see §3.6), never reused
   - `status` ∈ {`pending`, `confirmed`, `missed`}
 - `events(id PK, ts, lead_email_norm?, kind, detail)` — append-only audit log.
+
+### Idempotency & the crash window (at-most-once, honestly)
+Exactly-once delivery is impossible across the browser-submit → DB-write boundary, so we engineer
+for **at-most-once** and never silently re-submit:
+- Before clicking submit, the lead is moved `pending → attempting` and committed.
+- On clean success: `attempting → submitted`.
+- On restart/crash recovery, a lead still in `attempting` is **ambiguous** (it may have reached
+  the funnel before the crash). It is moved to `needs_review` and surfaced to the operator — it is
+  **never auto-resubmitted**, because a duplicate submit could double-trigger the funnel and annoy
+  the lead. Only `pending` leads are eligible for automatic submission.
+- A given normalized email is submitted **at most once ever**; `needs_review` requires a human
+  decision to clear.
 
 > Note: `form_accepted` means the page showed the thank-you/redirect state. It is **not** proof of
 > backend acceptance (v3 can silently discard server-side). Backend health is judged only by the
@@ -191,9 +219,17 @@ All steps run from the home residential IP using the **single warmed Chrome prof
 4. **Human interaction.** Move to the field, dwell, type the email at a human cadence (jittered
    keystrokes, occasional correction), tick the consent box, pause "to read," click "Sign Me Up!".
    (Fill `first_name` too if the live form has that field — verify at build time.)
-5. **Outcome detection.** Detect the thank-you/redirect state → record `form_accepted`. If a
-   **reCAPTCHA v2 challenge appears**, treat as a score-drop alarm → record `v2_challenge`,
-   **pause real sends, alert** (do not auto-solve by default).
+   **Token-freshness constraint:** v3 tokens expire ~2 minutes after they are minted. If the page
+   mints its token on *load* rather than on *submit*, an over-long human dwell can expire it and
+   the submission silently fails. Build-time check (§10) determines whether the token is minted on
+   submit (safe) or on load (cap dwell well under the expiry, or trigger a fresh `execute()` right
+   before clicking).
+5. **Outcome detection.** Detect the thank-you/redirect state → record `form_accepted` — but treat
+   this as *page-observed only, NOT proof of acceptance*: on a pure-v3 page a low score is
+   discarded **silently** with the same thank-you state. The authoritative health signal is the
+   canary (§7), not this step. If — and only if — the site has a **v2 fallback** configured (a
+   build-time finding) and a v2 challenge actually appears, record `v2_challenge`, **pause real
+   sends, and alert** (do not auto-solve by default).
 6. **Record & pace.** Write outcome to the ledger; the Scheduler waits a jittered human gap before
    the next lead. The browser is restarted every N leads to avoid memory leaks.
 
@@ -210,17 +246,22 @@ is driving) is not a signal v3 can observe when behavior is human-paced.
 - **Profile warm-up.** Before going live and periodically, the profile browses normally so it
   carries real cookies/history → higher v3 trust from day one. (Rung-2 adds a dedicated Google
   login during warm-up.)
-- **Canary.** Interleaved with real traffic at a realistic cadence, submit an operator-owned
-  address; an IMAP watcher confirms the funnel email arrives within a timeout. Pass → healthy.
-  Miss past threshold → **auto-pause real sends + alert** (so breakage costs minutes, not weeks).
-- **Idempotency.** SQLite ledger dedupes by email; state survives restarts and power cuts; an
-  interrupted lead resumes cleanly without double-submitting.
+- **Canary.** Interleaved with real traffic at a realistic cadence, submit a **fresh unique**
+  operator-owned address (catch-all domain → one inbox; see §3.6) so every probe is a net-new
+  funnel contact; an IMAP watcher confirms the funnel email arrives within a timeout. Pass →
+  healthy. Miss past threshold → **auto-pause real sends + alert** (so breakage costs minutes, not
+  weeks). *Known cost:* each canary adds one junk contact to the funnel — acceptable at a few/day,
+  but real, and a reason to keep canary cadence modest.
+- **Idempotency.** SQLite ledger dedupes by email; state survives restarts and power cuts. A lead
+  interrupted mid-submit (`attempting`) is moved to `needs_review` on recovery and **never
+  auto-resubmitted** (§5) — at-most-once, by design.
 - **Human pacing.** Active daytime hours only, jittered inter-lead gaps, soft daily cap,
   day-to-day variance (never exactly N at the same clock times).
 - **Auto-recovery.** systemd keeps the service alive across crashes/reboots; transient errors
   (network, timeout, selector miss) retry with capped backoff; browser restarts every N leads.
 - **Resilience to outages.** On internet drop or box reboot, the service resumes from the ledger;
-  no lead is lost or double-sent. Power loss mid-lead → the lead returns to `pending`.
+  no `pending` lead is lost and no `submitted`/`attempting` lead is auto-resent. Power loss
+  mid-submit → the lead is `attempting` → becomes `needs_review` for a human decision.
 - **Observability.** Local rotating logs + a daily summary to the Notifier (eligible / submitted /
   form_accepted / canary status / pauses).
 - **Escalation policy.** `v2_challenge` or repeated canary misses → auto-pause + alert. Operator
@@ -232,8 +273,10 @@ is driving) is not a signal v3 can observe when behavior is human-paced.
 
 | Failure | Detection | Response |
 |---|---|---|
-| v3 score drops, silent backend discard | Canary email never arrives | Auto-pause real sends, alert; consider trust-ladder climb |
-| reCAPTCHA v2 challenge shown | Submitter sees challenge widget | Record `v2_challenge`, pause, alert (optional solver/CUA fallback, off by default) |
+| v3 score drops, silent backend discard | **Canary email never arrives** (primary, authoritative) | Auto-pause real sends, alert; consider trust-ladder climb |
+| reCAPTCHA v2 challenge shown | Submitter sees challenge widget — *only if a v2 fallback is configured*; absent that, low score is silent (see canary row) | Record `v2_challenge`, pause, alert (optional solver/CUA fallback, off by default) |
+| v3 token expired before submit | Submission fails / no thank-you state after a long dwell | Cap dwell under ~2 min or re-`execute()` just before submit (§6.4) |
+| Crash between submit and DB write | Lead left in `attempting` on restart | Move to `needs_review`; never auto-resubmit (§5) |
 | Landingi DOM/form change | Selector miss / no thank-you state | Retry w/ resilient selectors; if persistent, alert; optional vision fallback to self-heal |
 | Profile flagged/burned | Canary misses despite real browser | Reset to fresh warmed profile (one command); climb ladder if needed |
 | Internet drop / reboot / power loss | Service restart | Resume from ledger; no double-send |
@@ -249,9 +292,10 @@ layout changes; residential-proxy rotation for IP-pattern mitigation.
 
 ## 9. Tech stack & hardware
 
-- **Hardware:** Intel **N100 mini-PC** (~$120, x86, ~6W 24/7). x86 chosen over Raspberry Pi to
-  avoid ARM GPU/WebGL fingerprint inconsistencies that would clash with a desktop-Chrome identity
-  and lower the v3 score. (Pi is possible but adds that risk class; not recommended.)
+- **Hardware:** Intel **N100 mini-PC** (~$130–180, x86; ~6–10 W idle, ~15–25 W while the browser
+  is active — single-digit dollars/year of electricity either way). x86 chosen over Raspberry Pi
+  to avoid ARM GPU/WebGL fingerprint inconsistencies that would clash with a desktop-Chrome
+  identity and lower the v3 score. (Pi is possible but adds that risk class; not recommended.)
 - **OS/runtime:** Linux + systemd service; **Xvfb** virtual display for headful-without-monitor.
 - **Language:** Python (best stealth/automation ecosystem).
 - **Browser engine:** **Patchright** (patched real Chrome) default; **Camoufox** alternative.
@@ -268,8 +312,13 @@ layout changes; residential-proxy rotation for IP-pattern mitigation.
   exists (and any hidden/required fields). If email-only, drop `first_name` handling.
 - **CAPTCHA specifics.** Confirm reCAPTCHA v3 (and whether a v2 fallback is configured), the site
   key, and the action name.
-- **Success/thank-you signal.** Identify the exact post-submit DOM/URL state to detect
-  `form_accepted`.
+- **Token-mint timing.** Determine whether `grecaptcha.execute()` runs on page load or on submit;
+  this sets the dwell cap / re-execute logic (§6.4) to avoid the ~2-min token expiry.
+- **Submit mechanism & success signal.** Identify whether submit is a navigation/redirect or an
+  AJAX POST, and the exact post-submit DOM/URL/response state to detect `form_accepted`.
+- **Funnel email-dedup behavior.** Confirm (via the first canary tests) that the funnel emails a
+  *new* contact each time — validating the fresh-address canary design (§3.6) and ruling out
+  plus-addressing collisions if a cheaper plus-addressed inbox is used instead of a catch-all.
 - **Resilient selectors.** Choose selectors by field name/type, not brittle absolute paths.
 
 ---
@@ -291,5 +340,9 @@ layout changes; residential-proxy rotation for IP-pattern mitigation.
   minutes** when acceptance stops.
 - The system runs unattended 24/7 on the mini-PC, recovering automatically from crashes, reboots,
   and connectivity blips.
-- No paid services required at the target volume (solver/proxy remain optional break-glass).
-- The operator's primary Google identity is never placed at risk.
+- No paid **anti-bot** services required at the target volume (solver/proxy remain optional
+  break-glass). The only standing infra cost is a cheap catch-all domain/mailbox for the canary
+  (~$10–15/yr; e.g. Cloudflare Email Routing → one inbox) plus the mini-PC.
+- Default operation **never uses the operator's primary Google account.** It is reachable only by
+  an explicit, eyes-open opt-in to trust-ladder rung 3 (§3.5), which the staging is designed to
+  avoid ever needing.
