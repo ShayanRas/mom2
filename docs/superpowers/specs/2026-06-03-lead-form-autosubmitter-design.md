@@ -134,18 +134,18 @@ These were settled during brainstorming; recording the *why* so they aren't reli
 
 ## 4. Architecture
 
-A single long-running Python service on a low-power x86 mini-PC on the operator's home network,
-managed by systemd, structured as isolated parts behind clean seams.
+A single long-running Python service on the operator's **Windows laptop** (home residential
+network), kept alive by **Windows Task Scheduler**, structured as isolated parts behind clean seams.
 
 ```
 ┌───────────────────────────────────────────────────────────────────────┐
-│  mini-PC (home residential IP) — systemd service, auto-restart         │
+│  Windows laptop (home residential IP) — Task Scheduler, auto-restart    │
 │                                                                        │
 │  [LeadSource]──▶[Ledger]──▶[Scheduler]──▶[Submitter]──▶ Landingi form   │
 │   interface     SQLite      human-pace    Patchright    (reCAPTCHA v3)  │
-│   (your pipe)   dedupe +     gate         real Chrome,                  │
+│   (your pipe)   dedupe +     gate         native Chrome,                │
 │                 attempts +                warmed profile,               │
-│                 outcomes                  headful/Xvfb                  │
+│                 outcomes                  headful (real desktop)        │
 │                                                                        │
 │              [Canary + Monitor]            [Notifier]                   │
 │              submit owned address          Telegram / email            │
@@ -233,7 +233,8 @@ All steps run from the home residential IP using the **single warmed Chrome prof
 1. **Eligibility & dedupe.** Pull next eligible lead (consent true, not already in ledger as
    submitted/duplicate). Mark `in-progress`.
 2. **Open the warmed profile context.** Persistent user-data-dir (cookies/history intact),
-   Patchright-patched Chrome, **headful under Xvfb** (headless is detectable).
+   Patchright + **native Windows Chrome** (`channel="chrome"`), **headful on the real desktop**
+   (headless is detectable; no Xvfb needed on Windows).
 3. **Real page load.** Navigate to the live Landingi URL so the page's own `grecaptcha.execute()`
    mints a legitimate v3 token tied to a real pageview. Tokens are never forged.
 4. **Human interaction.** Move to the field, dwell, type the email at a human cadence (jittered
@@ -295,7 +296,7 @@ is driving) is not a signal v3 can observe when behavior is human-paced.
 |---|---|---|
 | v3 score drops, silent backend discard | **Canary email never arrives** (primary, authoritative) | Auto-pause real sends, alert; consider trust-ladder climb |
 | reCAPTCHA v2 challenge shown | Submitter sees challenge widget — *only if a v2 fallback is configured*; absent that, low score is silent (see canary row) | Record `v2_challenge`, pause, alert (optional solver/CUA fallback, off by default) |
-| v3 token expired before submit | Submission fails / no thank-you state after a long dwell | Cap dwell under ~2 min or re-`execute()` just before submit (§6.4) |
+| v3 token expired before submit | Submission fails / no `/send?hash=` redirect after a long dwell | Low risk — spike confirmed the token is minted **at submit** (§6 step 4); defensively keep dwell well under ~2 min |
 | Crash between submit and DB write | Lead left in `attempting` on restart | Move to `needs_review`; never auto-resubmit (§5) |
 | Landingi DOM/form change | Selector miss / no thank-you state | Retry w/ resilient selectors; if persistent, alert; optional vision fallback to self-heal |
 | Profile flagged/burned | Canary misses despite real browser | Reset to fresh warmed profile (one command); climb ladder if needed |
@@ -368,11 +369,11 @@ All previously-open items were answered live (`spikes/submit_test/RESULT.md`):
   restarts and power loss.
 - The canary reliably confirms backend acceptance end-to-end and **auto-pauses + alerts within
   minutes** when acceptance stops.
-- The system runs unattended 24/7 on the mini-PC, recovering automatically from crashes, reboots,
-  and connectivity blips.
+- The system runs unattended 24/7 on the operator's Windows laptop, recovering automatically from
+  crashes, reboots, and connectivity blips.
 - No paid **anti-bot** services required at the target volume (solver/proxy remain optional
   break-glass). The only standing infra cost is a cheap catch-all domain/mailbox for the canary
-  (~$10–15/yr; e.g. Cloudflare Email Routing → one inbox) plus the mini-PC.
+  (~$10–15/yr; e.g. Cloudflare Email Routing → one inbox); the laptop is already owned.
 - Default operation **never uses the operator's primary Google account.** It is reachable only by
   an explicit, eyes-open opt-in to trust-ladder rung 3 (§3.5), which the staging is designed to
   avoid ever needing.
