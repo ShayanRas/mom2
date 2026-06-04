@@ -1,0 +1,7 @@
+# Spikes are throwaway experiments — keep the findings + scripts, drop the bulky/ephemeral bits.
+.venv/
+*/userdata/
+*/out/
+recon/page.html
+install.log
+__pycache__/

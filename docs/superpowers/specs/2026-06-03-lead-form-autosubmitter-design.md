@@ -1,8 +1,28 @@
 # Lead-Form Auto-Submitter — Design Spec
 
 **Date:** 2026-06-03
-**Status:** Approved for planning
+**Status:** Approved for planning — **core approach VALIDATED by live spike (2026-06-03)**
 **Owner:** srastgou@appficiencyinc.com (Enagic "Dream Team" group)
+
+---
+
+## 0. Validation status (live spike, 2026-06-03)
+
+The riskiest assumption was tested end-to-end before planning. See
+`spikes/submit_test/RESULT.md` and `spikes/recon/FINDINGS.md`.
+
+- ✅ **reCAPTCHA v3 passed end-to-end:** a lead submitted via **native Windows Chrome (Patchright,
+  `channel="chrome"`, headful)** from the home **Bell residential IP**, at human typing pace,
+  **landed as a real contact in the funnel dashboard** — no solver, no proxy, first try.
+- ✅ **Confirmed mechanics:** invisible reCAPTCHA v3, site key
+  `6LdKrHsjAAAAABdQ3WpMFH24cXPVkm1YA-KQWjW-`, token via hidden input `g-recaptchav3-token` minted
+  **at submit**; honeypot `_name_` must stay empty; success = **`302 → /send?hash=…`**; funnel
+  backend = **ActiveCampaign** (dedupes by email).
+- ✅ **Email-validity gate found:** a `+alias` address was rejected (no contact created); a plain
+  address worked. → No plus-addressing anywhere, including the canary (use plain local-parts on a
+  catch-all domain). Real Meta-lead addresses are normal, so unaffected.
+- ✅ **Runtime decided:** runs on the operator's **Windows laptop** (the exact validated
+  environment) — no special hardware for now; Linux/N100 deferred (would need a parity re-test).
 
 ---
 
@@ -217,19 +237,17 @@ All steps run from the home residential IP using the **single warmed Chrome prof
 3. **Real page load.** Navigate to the live Landingi URL so the page's own `grecaptcha.execute()`
    mints a legitimate v3 token tied to a real pageview. Tokens are never forged.
 4. **Human interaction.** Move to the field, dwell, type the email at a human cadence (jittered
-   keystrokes, occasional correction), tick the consent box, pause "to read," click "Sign Me Up!".
-   (Fill `first_name` too if the live form has that field — verify at build time.)
-   **Token-freshness constraint:** v3 tokens expire ~2 minutes after they are minted. If the page
-   mints its token on *load* rather than on *submit*, an over-long human dwell can expire it and
-   the submission silently fails. Build-time check (§10) determines whether the token is minted on
-   submit (safe) or on load (cap dwell well under the expiry, or trigger a fresh `execute()` right
-   before clicking).
-5. **Outcome detection.** Detect the thank-you/redirect state → record `form_accepted` — but treat
-   this as *page-observed only, NOT proof of acceptance*: on a pure-v3 page a low score is
-   discarded **silently** with the same thank-you state. The authoritative health signal is the
-   canary (§7), not this step. If — and only if — the site has a **v2 fallback** configured (a
-   build-time finding) and a v2 challenge actually appears, record `v2_challenge`, **pause real
-   sends, and alert** (do not auto-solve by default).
+   keystrokes, occasional correction), tick the consent box (`field[31]`), pause "to read," click
+   the form's `button[type="submit"]`. Fill `first_name` (confirmed present) + `email`. **Leave the
+   `_name_` honeypot empty.** Use only **valid, plain** email addresses (no plus-addressing — §0).
+   *Token freshness is a non-issue here:* the spike confirmed the v3 token is minted **at submit**
+   (no long-lived load-time token to expire).
+5. **Outcome detection.** Success signal (confirmed by spike) = **navigation to `/send?hash=…`**
+   (HTTP `302` from `POST /submit/…`) → record `form_accepted`. Treat this as *page-observed only,
+   NOT proof of acceptance*: a low v3 score is discarded **silently** with a similar thank-you
+   state. The authoritative health signal is the canary (§7), not this step. No v2 fallback was
+   observed; if one ever appears, record `v2_challenge`, **pause real sends, and alert** (do not
+   auto-solve by default).
 6. **Record & pace.** Write outcome to the ledger; the Scheduler waits a jittered human gap before
    the next lead. The browser is restarted every N leads to avoid memory leaks.
 
@@ -247,8 +265,9 @@ is driving) is not a signal v3 can observe when behavior is human-paced.
   carries real cookies/history → higher v3 trust from day one. (Rung-2 adds a dedicated Google
   login during warm-up.)
 - **Canary.** Interleaved with real traffic at a realistic cadence, submit a **fresh unique**
-  operator-owned address (catch-all domain → one inbox; see §3.6) so every probe is a net-new
-  funnel contact; an IMAP watcher confirms the funnel email arrives within a timeout. Pass →
+  operator-owned address (catch-all domain → one inbox; see §3.6) — a **plain** unique local-part,
+  NEVER plus-addressing (§0) — so every probe is a net-new, accepted funnel contact; an IMAP
+  watcher confirms the funnel email arrives within a timeout. Pass →
   healthy. Miss past threshold → **auto-pause real sends + alert** (so breakage costs minutes, not
   weeks). *Known cost:* each canary adds one junk contact to the funnel — acceptable at a few/day,
   but real, and a reason to keep canary cadence modest.
@@ -257,8 +276,9 @@ is driving) is not a signal v3 can observe when behavior is human-paced.
   auto-resubmitted** (§5) — at-most-once, by design.
 - **Human pacing.** Active daytime hours only, jittered inter-lead gaps, soft daily cap,
   day-to-day variance (never exactly N at the same clock times).
-- **Auto-recovery.** systemd keeps the service alive across crashes/reboots; transient errors
-  (network, timeout, selector miss) retry with capped backoff; browser restarts every N leads.
+- **Auto-recovery.** Windows Task Scheduler/NSSM keeps the service alive across crashes/reboots
+  (run at logon, restart on failure); transient errors (network, timeout, selector miss) retry with
+  capped backoff; browser restarts every N leads.
 - **Resilience to outages.** On internet drop or box reboot, the service resumes from the ledger;
   no `pending` lead is lost and no `submitted`/`attempting` lead is auto-resent. Power loss
   mid-submit → the lead is `attempting` → becomes `needs_review` for a human decision.
@@ -292,34 +312,44 @@ layout changes; residential-proxy rotation for IP-pattern mitigation.
 
 ## 9. Tech stack & hardware
 
-- **Hardware:** Intel **N100 mini-PC** (~$130–180, x86; ~6–10 W idle, ~15–25 W while the browser
-  is active — single-digit dollars/year of electricity either way). x86 chosen over Raspberry Pi
-  to avoid ARM GPU/WebGL fingerprint inconsistencies that would clash with a desktop-Chrome
-  identity and lower the v3 score. (Pi is possible but adds that risk class; not recommended.)
-- **OS/runtime:** Linux + systemd service; **Xvfb** virtual display for headful-without-monitor.
-- **Language:** Python (best stealth/automation ecosystem).
-- **Browser engine:** **Patchright** (patched real Chrome) default; **Camoufox** alternative.
-  Pluggable behind a `Submitter` interface; canary data picks the winner empirically.
-- **Persistence:** SQLite (file-based, power-loss safe, zero ops).
+- **Hardware/runtime (VALIDATED):** the operator's **Windows laptop, running 24/7** — the exact
+  environment the spike passed in. No special hardware for now.
+  - **OS:** Windows 11; **browser: native Google Chrome** via Patchright `channel="chrome"`,
+    **headful** (real desktop — no Xvfb needed). This is the canonical, highest-trust fingerprint
+    and is what we proved works.
+  - **Service/scheduling:** run as a background service via **Windows Task Scheduler** (run at
+    logon/boot, restart on failure) or NSSM — the Windows equivalent of the earlier systemd plan.
+  - *Deferred:* a dedicated always-on box (e.g. N100 mini-PC). If moved off the laptop, prefer
+    **Windows + Chrome** to keep the validated fingerprint; a Linux/N100 move would require a
+    parity re-test of the spike first.
+- **Language:** Python (matches the spike; best stealth/automation ecosystem).
+- **Browser engine:** **Patchright + native Chrome (`channel="chrome"`)** — validated. Engine stays
+  pluggable behind a `Submitter` interface (Camoufox as a documented alternative), but native
+  Chrome is the proven default.
+- **Persistence:** SQLite (file-based, crash-safe, zero ops).
 - **Notifications:** Telegram bot webhook (simple) or SMTP email.
-- **Canary inbox:** an operator-owned mailbox read over IMAP.
+- **Canary inbox:** an operator-owned **catch-all domain → one mailbox**, read over IMAP; probes use
+  **plain** unique local-parts (NO plus-addressing — see §0).
 
 ---
 
-## 10. Build-time verifications (must confirm against the live page before coding the Submitter)
+## 10. Build-time verifications — RESOLVED by the 2026-06-03 spike
 
-- **Exact form fields.** WebFetch saw *email + consent* only; confirm whether a first-name field
-  exists (and any hidden/required fields). If email-only, drop `first_name` handling.
-- **CAPTCHA specifics.** Confirm reCAPTCHA v3 (and whether a v2 fallback is configured), the site
-  key, and the action name.
-- **Token-mint timing.** Determine whether `grecaptcha.execute()` runs on page load or on submit;
-  this sets the dwell cap / re-execute logic (§6.4) to avoid the ~2-min token expiry.
-- **Submit mechanism & success signal.** Identify whether submit is a navigation/redirect or an
-  AJAX POST, and the exact post-submit DOM/URL/response state to detect `form_accepted`.
-- **Funnel email-dedup behavior.** Confirm (via the first canary tests) that the funnel emails a
-  *new* contact each time — validating the fresh-address canary design (§3.6) and ruling out
-  plus-addressing collisions if a cheaper plus-addressed inbox is used instead of a catch-all.
-- **Resilient selectors.** Choose selectors by field name/type, not brittle absolute paths.
+All previously-open items were answered live (`spikes/submit_test/RESULT.md`):
+
+- **Form fields:** ✅ `first_name` (text) + `email` + consent `field[31]`; honeypot `_name_` (keep
+  empty); hidden `_lead_uuid`/`_uid`/`_redirect`/`list[2]`/`form`/`tags`/`field[13|16|17|18]`.
+- **CAPTCHA:** ✅ reCAPTCHA **v3 invisible**, site key `6LdKrHsjAAAAABdQ3WpMFH24cXPVkm1YA-KQWjW-`,
+  token via hidden input `g-recaptchav3-token`. **No v2 fallback** observed.
+- **Token-mint timing:** ✅ minted **at submit** → no dwell/expiry risk.
+- **Submit mechanism & success signal:** ✅ `POST /submit/2a452871fc3c7cb556a5` → **`302` →
+  `/send?hash=…`** is the `form_accepted` signal.
+- **Funnel dedup / email validity:** ✅ ActiveCampaign dedupes by email; **plus-addressed addresses
+  are rejected** → canary uses plain catch-all local-parts.
+- **Selectors:** use field `name`/`type` (`input[name="first_name"|"email"|"field[31]"]`,
+  `form button[type="submit"]`), not brittle generated IDs.
+
+*(Re-verify only if the page is later redesigned; the canary will flag functional drift regardless.)*
 
 ---
 
