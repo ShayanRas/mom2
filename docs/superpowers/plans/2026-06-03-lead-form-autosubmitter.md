@@ -330,6 +330,8 @@ class CanaryCfg:
     confirm_timeout_seconds: int
     every_n_leads: int
     imap_host: str
+    miss_threshold: int = 2                 # consecutive misses before auto-pause (spec §7)
+    folders: tuple = ("INBOX", "Junk")      # search Inbox AND Junk to avoid false misses
     imap_user: str = ""
     imap_password: str = ""
 
@@ -374,6 +376,8 @@ def load_config(path: Path) -> Config:
             domain=can["domain"], sender_match=can["sender_match"],
             confirm_timeout_seconds=can["confirm_timeout_seconds"],
             every_n_leads=can["every_n_leads"], imap_host=can["imap_host"],
+            miss_threshold=can.get("miss_threshold", 2),
+            folders=tuple(can.get("folders", ["INBOX", "Junk"])),
             imap_user=os.environ.get("LS_IMAP_USER", ""),
             imap_password=os.environ.get("LS_IMAP_PASSWORD", ""),
         ),
@@ -414,10 +418,12 @@ browser_restart_every = 10         # restart Chrome every N submits
 
 [canary]
 domain = "canary.yourdomain.com"   # catch-all -> one inbox; PLAIN local-parts only
-sender_match = "baharehvajed.com"  # funnel sender to look for
-confirm_timeout_seconds = 600
+sender_match = "baharehvajed.com"  # funnel sender (info@baharehvajed.com — note .com)
+confirm_timeout_seconds = 1200     # ~20 min; measure real funnel latency and tune
 every_n_leads = 8                  # run a canary roughly every N real submits
-imap_host = "imap.yourmail.com"
+miss_threshold = 2                 # consecutive misses before auto-pause (1 miss = warning)
+folders = ["INBOX", "Junk"]        # search both so a spam-foldered email still PASSES
+imap_host = "imap.yourmail.com"    # the DESTINATION mailbox the catch-all forwards to
 
 [notifier]
 kind = "telegram"                  # console | telegram | email
@@ -646,6 +652,15 @@ def test_submitted_since_count_for_canary_cadence(tmp_path):
         L.add_lead(LeadRecord("N", e, True)); L.mark_attempting(e)
         L.mark_submitted(e, Outcome.FORM_ACCEPTED)
     assert L.total_submitted() == 2
+
+def test_consecutive_canary_misses_counts_trailing_misses(tmp_path):
+    L = make_ledger(tmp_path)
+    L.add_canary_run("a@d.com"); L.confirm_canary("a@d.com")
+    c2 = L.add_canary_run("b@d.com"); L.mark_canary_missed(c2)
+    c3 = L.add_canary_run("c@d.com"); L.mark_canary_missed(c3)
+    assert L.consecutive_canary_misses() == 2
+    L.add_canary_run("d@d.com"); L.confirm_canary("d@d.com")   # a confirm resets the streak
+    assert L.consecutive_canary_misses() == 0
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -838,12 +853,26 @@ class Ledger:
     def pending_canaries(self):
         return [dict(r) for r in self.db.execute(
             "SELECT * FROM canary_runs WHERE status=?", (CanaryStatus.PENDING.value,)).fetchall()]
+
+    def consecutive_canary_misses(self) -> int:
+        """Trailing 'missed' runs since the most recent 'confirmed' (pending ignored).
+        Ordered by id (monotonic) so it's deterministic even when sent_at ties."""
+        rows = self.db.execute(
+            "SELECT status FROM canary_runs WHERE status IN (?, ?) ORDER BY id DESC",
+            (CanaryStatus.MISSED.value, CanaryStatus.CONFIRMED.value)).fetchall()
+        n = 0
+        for r in rows:
+            if r["status"] == CanaryStatus.MISSED.value:
+                n += 1
+            else:
+                break
+        return n
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_ledger.py -v`
-Expected: PASS (7 tests)
+Expected: PASS (8 tests)
 
 - [ ] **Step 5: Commit**
 
@@ -980,6 +1009,11 @@ def test_fill_plan_excludes_honeypot_and_includes_fields():
     assert plan["consent_selector"] == 'input[name="field[31]"]'
     # honeypot must never be in the plan
     assert all("_name_" not in sel for sel in plan["text_fields"])
+
+def test_fill_plan_defaults_blank_name_to_friend():
+    # spec §5: first_name is required; empty/missing -> neutral default, never a blank field
+    plan = fill_plan(LeadRecord("   ", "ada@x.com", True))
+    assert plan["text_fields"]['input[name="first_name"]'] == "Friend"
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -1010,10 +1044,15 @@ def classify_result(final_url: Optional[str], success_marker: str) -> Outcome:
     return Outcome.REJECTED
 
 
+def effective_name(first_name: str) -> str:
+    """first_name is required by the form (spec §5); fall back rather than submit blank."""
+    return first_name.strip() or "Friend"
+
+
 def fill_plan(lead: LeadRecord) -> dict:
     """Pure description of what to fill — honeypot deliberately excluded."""
     return {
-        "text_fields": {FIRST_NAME_SEL: lead.first_name, EMAIL_SEL: lead.email},
+        "text_fields": {FIRST_NAME_SEL: effective_name(lead.first_name), EMAIL_SEL: lead.email},
         "consent_selector": CONSENT_SEL,
         "submit_selector": SUBMIT_SEL,
     }
@@ -1075,7 +1114,7 @@ class PatchrightSubmitter:
         try:
             page.goto(self.config.target_url, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(self.rng.randint(2500, 4500))
-            self._human_type(page, FIRST_NAME_SEL, first_name)
+            self._human_type(page, FIRST_NAME_SEL, effective_name(first_name))
             page.wait_for_timeout(self.rng.randint(600, 1200))
             self._human_type(page, EMAIL_SEL, email)
             page.wait_for_timeout(self.rng.randint(500, 1000))
@@ -1101,7 +1140,7 @@ class PatchrightSubmitter:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_submitter.py -v`
-Expected: PASS (4 tests)
+Expected: PASS (5 tests)
 
 - [ ] **Step 5: Write the opt-in live test (skipped by default)**
 
@@ -1228,18 +1267,28 @@ class InboxReader(Protocol):
 
 
 class ImapInboxReader:
-    """Reads a catch-all mailbox over IMAP and checks for a funnel email to `address`."""
+    """Reads a catch-all destination mailbox over IMAP and checks for a funnel email to `address`.
 
-    def __init__(self, host: str, user: str, password: str):
+    Searches multiple folders (Inbox AND Junk) so a spam-foldered confirmation still counts as a
+    PASS — otherwise the canary would false-pause the pipeline (spec §7 / review I2).
+    """
+
+    def __init__(self, host: str, user: str, password: str, folders=("INBOX", "Junk")):
         self.host, self.user, self.password = host, user, password
+        self.folders = folders
 
     def has_message_for(self, address: str, sender_match: str) -> bool:
         conn = imaplib.IMAP4_SSL(self.host)
         try:
             conn.login(self.user, self.password)
-            conn.select("INBOX")
-            typ, data = conn.search(None, "TO", address, "FROM", sender_match)
-            return typ == "OK" and bool(data and data[0].split())
+            for folder in self.folders:
+                typ, _ = conn.select(folder)
+                if typ != "OK":
+                    continue                      # folder may not exist on this provider
+                typ, data = conn.search(None, "TO", address, "FROM", sender_match)
+                if typ == "OK" and data and data[0].split():
+                    return True
+            return False
         finally:
             try:
                 conn.logout()
@@ -1461,7 +1510,7 @@ def build(tmp_path, submitter, canary, leads=()):
     class Cfg:  # minimal shape used by Service
         class pacing: active_start_hour=9; active_end_hour=21; daily_cap=30; \
             min_gap_seconds=1; max_gap_seconds=1; browser_restart_every=10
-        class canary: every_n_leads = 2
+        class canary: every_n_leads = 2; miss_threshold = 2; confirm_timeout_seconds = 1200
     svc = Service(config=Cfg, ledger=L, leadsource=None, submitter=submitter,
                   canary=canary, notifier=_Recorder(), clock=lambda: T,
                   rng=random.Random(0))
@@ -1491,14 +1540,24 @@ def test_tick_does_nothing_when_paused(tmp_path):
     assert L.get_status("a@x.com") == LeadStatus.PENDING
 
 
-def test_canary_miss_pauses_and_alerts(tmp_path):
+def test_single_canary_miss_warns_but_does_not_pause(tmp_path):
     sub = FakeSubmitter()
-    canary = FakeCanary(); canary.confirm = False
-    svc, L = build(tmp_path, sub, canary, leads=[LeadRecord("A", "a@x.com", True)])
-    # force canary check this tick and a timeout outcome
-    svc.run_canary_and_check(timed_out=True)
+    svc, L = build(tmp_path, sub, FakeCanary())
+    L.add_canary_run("canary-1@d.com")               # one overdue probe
+    svc.evaluate_canary_timeouts(timeout_seconds=0)
+    assert L.is_paused() is False                     # below threshold (2) -> warn only
+    assert any("warning" in a.lower() for a in svc.notifier.alerts)
+
+
+def test_two_consecutive_canary_misses_pause_and_alert(tmp_path):
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary())
+    L.add_canary_run("canary-1@d.com")
+    svc.evaluate_canary_timeouts(timeout_seconds=0)   # miss #1 -> warn
+    L.add_canary_run("canary-2@d.com")
+    svc.evaluate_canary_timeouts(timeout_seconds=0)   # miss #2 -> pause
     assert L.is_paused() is True
-    assert any("canary" in a.lower() for a in svc.notifier.alerts)
+    assert any("paused" in a.lower() for a in svc.notifier.alerts)
 
 
 def test_startup_recovery_flags_attempting(tmp_path):
@@ -1549,18 +1608,6 @@ class Service:
         for lead in self.leadsource.fetch():
             self.ledger.add_lead(lead)
 
-    def run_canary_and_check(self, timed_out: bool = False):
-        """Send a probe, then evaluate confirmation. `timed_out` forces a miss verdict
-        (the loop passes True only after confirm_timeout_seconds with no delivery)."""
-        if not timed_out:
-            self.canary.send_probe()
-            return
-        # Timeout reached with the probe still unconfirmed -> health failure.
-        self.ledger.set_paused(True, "canary missed")
-        self.notifier.alert(
-            "PAUSED: canary email did not arrive within timeout — submissions may be "
-            "silently dropped. Investigate before resuming.")
-
     def tick(self):
         now = self.clock()
         count_today = self.ledger.count_submitted_today()
@@ -1584,79 +1631,34 @@ class Service:
             self._submits_since_canary = 0
             self.canary.send_probe()
 
-    def run_forever(self, sleep=time.sleep):
-        self.startup_recovery()
-        while True:
-            self.ingest()
-            self.canary.poll_once()
-            self.tick()
-            sleep(next_gap_seconds(self.rng, self.config.pacing.min_gap_seconds,
-                                   self.config.pacing.max_gap_seconds))
-```
-
-- [ ] **Step 4: Run test to verify it passes**
-
-Run: `pytest tests/test_service.py -v`
-Expected: PASS (4 tests)
-
-- [ ] **Step 5: Commit**
-
-```bash
-git add src/leadsubmitter/service.py tests/test_service.py
-git commit -m "feat: service orchestrator with pause + recovery"
-```
-
----
-
-### Task 11: Entrypoint + wiring + canary-timeout loop
-
-**Files:**
-- Create: `src/leadsubmitter/__main__.py`
-- Modify: `src/leadsubmitter/service.py` (add `poll_canaries_with_timeout`)
-- Test: `tests/test_service.py` (add timeout-eval test)
-
-- [ ] **Step 1: Write the failing test**
-
-```python
-# tests/test_service.py  (append)
-from datetime import timedelta
-
-def test_canary_timeout_eval_pauses_after_deadline(tmp_path):
-    sub = FakeSubmitter()
-    canary = FakeCanary(); canary.confirm = False
-    svc, L = build(tmp_path, sub, canary)
-    # a probe sent "now" with a 0-second timeout is immediately overdue
-    L.add_canary_run("canary-z@d.com")
-    svc.evaluate_canary_timeouts(timeout_seconds=0)
-    assert L.is_paused() is True
-```
-
-- [ ] **Step 2: Run test to verify it fails**
-
-Run: `pytest tests/test_service.py::test_canary_timeout_eval_pauses_after_deadline -v`
-Expected: FAIL — `AttributeError: 'Service' object has no attribute 'evaluate_canary_timeouts'`
-
-- [ ] **Step 3: Add the timeout evaluator to Service**
-
-```python
-# src/leadsubmitter/service.py  (add method inside class Service)
     def evaluate_canary_timeouts(self, timeout_seconds: int):
+        """Mark overdue pending probes as missed; pause only after >=miss_threshold
+        CONSECUTIVE misses (a single miss is likely transient email delay — spec §7)."""
         from datetime import datetime, timezone
         now = self.clock().astimezone(timezone.utc)
+        newly_missed = False
         for run in self.ledger.pending_canaries():
             sent = datetime.fromisoformat(run["sent_at"])
             if (now - sent).total_seconds() >= timeout_seconds:
                 self.ledger.mark_canary_missed(run["id"])
-                self.ledger.set_paused(True, "canary missed")
-                self.notifier.alert(
-                    "PAUSED: canary email did not arrive within timeout — submissions may "
-                    "be silently dropped. Investigate before resuming.")
-```
+                newly_missed = True
+        if not newly_missed:
+            return
+        misses = self.ledger.consecutive_canary_misses()
+        threshold = self.config.canary.miss_threshold
+        if misses >= threshold:
+            self.ledger.set_paused(True, f"canary missed x{misses}")
+            self.notifier.alert(
+                f"PAUSED after {misses} consecutive canary misses — submissions may be silently "
+                f"dropped. Investigate before resuming.")
+        else:
+            self.notifier.alert(
+                f"WARNING: canary miss {misses}/{threshold} (possibly transient email delay). "
+                f"Will auto-pause at {threshold}.")
 
-Then change `run_forever` to call it each loop (after `poll_once`):
-
-```python
-# in run_forever(), replace the body of the while loop with:
+    def run_forever(self, sleep=time.sleep):
+        self.startup_recovery()
+        while True:
             self.ingest()
             self.canary.poll_once()
             self.evaluate_canary_timeouts(self.config.canary.confirm_timeout_seconds)
@@ -1668,14 +1670,37 @@ Then change `run_forever` to call it each loop (after `poll_once`):
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_service.py -v`
-Expected: PASS (all service tests)
+Expected: PASS (5 tests — submit, paused, single-miss-warn, two-miss-pause, recovery)
 
-- [ ] **Step 5: Write the entrypoint**
+> Note: the canary timeout/threshold evaluator (`evaluate_canary_timeouts`) is defined here in
+> Task 10 (it's exercised by the two miss tests above) and wired into `run_forever`. Task 11 is
+> only the entrypoint.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/leadsubmitter/service.py tests/test_service.py
+git commit -m "feat: service orchestrator with threshold pause + recovery"
+```
+
+---
+
+### Task 11: Entrypoint & Rung-1 go-live probe mode
+
+**Files:**
+- Create: `src/leadsubmitter/__main__.py`
+
+- [ ] **Step 1: Write the entrypoint (default run loop + `--probe` go-live gate)**
+
+The `--probe` mode is the **Rung-1 go-live gate** (spec §7): before real leads ever flow, send one
+canary from the production profile and block until it lands (or times out), so we re-confirm the
+exact shipping config works. Glue/IO — exercised manually in Task 12, not unit-tested.
 
 ```python
 # src/leadsubmitter/__main__.py
 import random
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1688,38 +1713,67 @@ from .notifier import make_notifier
 from .service import Service
 
 
-def main(argv=None):
-    argv = argv or sys.argv[1:]
-    config_path = argv[0] if argv else "config.toml"
-    cfg = load_config(Path(config_path))
-
+def _build(cfg):
     def clock():
         return datetime.now(timezone.utc)
-
     rng = random.Random()
     ledger = Ledger(cfg.paths.db_path, clock=clock, tz=cfg.timezone)
     leadsource = FileLeadSource(cfg.paths.leads_dir, cfg.paths.processed_dir)
     submitter = PatchrightSubmitter(cfg, rng)
     notifier = make_notifier(cfg.notifier)
-    inbox = ImapInboxReader(cfg.canary.imap_host, cfg.canary.imap_user, cfg.canary.imap_password)
+    inbox = ImapInboxReader(cfg.canary.imap_host, cfg.canary.imap_user,
+                            cfg.canary.imap_password, folders=cfg.canary.folders)
     canary = Canary(cfg.canary.domain, cfg.canary.sender_match, submitter, inbox, ledger, rng)
-
     service = Service(cfg, ledger, leadsource, submitter, canary, notifier, clock, rng)
+    return service, submitter, canary, cfg
+
+
+def run_probe(cfg, canary, poll_every=30) -> int:
+    """Rung-1 go-live gate: one probe, wait for IMAP confirmation, return 0 (pass) / 1 (fail)."""
+    probe = canary.send_probe()
+    print(f"[probe] sent {probe}; waiting up to {cfg.canary.confirm_timeout_seconds}s ...")
+    deadline = time.time() + cfg.canary.confirm_timeout_seconds
+    while time.time() < deadline:
+        if canary.poll_once():
+            print(f"[probe] GO-LIVE GATE PASSED — {probe} landed in the funnel.")
+            return 0
+        time.sleep(poll_every)
+    print(f"[probe] GO-LIVE GATE FAILED — {probe} never arrived. Do NOT submit real leads; "
+          f"investigate or climb the trust ladder (spec §3.5).")
+    return 1
+
+
+def main(argv=None):
+    argv = list(argv if argv is not None else sys.argv[1:])
+    probe_mode = "--probe" in argv
+    argv = [a for a in argv if a != "--probe"]
+    config_path = argv[0] if argv else "config.toml"
+    cfg = load_config(Path(config_path))
+
+    service, submitter, canary, cfg = _build(cfg)
     try:
+        if probe_mode:
+            return run_probe(cfg, canary)
         service.run_forever()
     finally:
         submitter.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
 ```
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 2: Verify it imports cleanly (no run)**
+
+Run: `python -c "from leadsubmitter.__main__ import main, run_probe; print('ok')"`
+Expected: prints `ok` (no import errors; we do not start the loop here)
+
+- [ ] **Step 3: Commit**
 
 ```bash
-git add src/leadsubmitter/service.py src/leadsubmitter/__main__.py tests/test_service.py
-git commit -m "feat: entrypoint + canary timeout-based auto-pause loop"
+git add src/leadsubmitter/__main__.py
+git commit -m "feat: entrypoint with Rung-1 --probe go-live gate"
 ```
 
 ---
@@ -1756,8 +1810,10 @@ on the operator's Windows laptop, 24/7, with canary-based health monitoring.
 5. Create the lead drop dir: `mkdir data\leads`
 
 ## Run
+- **Go-live gate (run first, once):** `python -m leadsubmitter --probe config.toml` — sends one
+  canary and blocks until it lands; only start the service after **GO-LIVE GATE PASSED**.
 - Foreground (testing): `python -m leadsubmitter config.toml`
-- 24/7 service: see `docs/ops/windows-task-scheduler.md`
+- 24/7 service: see `docs/ops/windows-task-scheduler.md` (incl. required unattended-desktop setup)
 
 ## Lead input
 Drop `*.csv` (`first_name,email,consent`) or `*.jsonl` files into `data\leads\`.
@@ -1806,16 +1862,45 @@ Register-ScheduledTask -TaskName "leadsubmitter" -Action $action -Trigger $trigg
             -Settings $settings -RunLevel Highest
 ```
 
+## Unattended-desktop prerequisites (REQUIRED — headful Chrome needs a live interactive session)
+"Run at logon" only fires if someone logs on, and headful Chrome dies at a lock screen. So:
+1. **Auto-logon on boot:** `netplwiz` → uncheck "Users must enter a user name and password" →
+   enter the account password (or set `DefaultUserName`/`DefaultPassword`/`AutoAdminLogon` under
+   `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`). This makes the interactive
+   session exist after an unattended reboot.
+2. **Never lock / sleep / blank the display on AC:**
+   - Settings → Accounts → Sign-in options → "If you've been away…": **Never**.
+   - Settings → System → Power → Screen & sleep → on AC: Screen **Never**, Sleep **Never**.
+   - Belt-and-suspenders: `powercfg /change monitor-timeout-ac 0` and
+     `powercfg /change standby-timeout-ac 0`.
+   - Disable the lock-screen screensaver, or set screensaver "On resume, display logon screen" OFF.
+3. **Defer forced Windows Update reboots:** set **active hours** to span your day, and pause
+   updates / set the metered-connection or group-policy deferral so the box doesn't reboot to a
+   locked state unattended.
+4. **Task runs in the interactive session:** keep "**Run only when user is logged on**" (NOT
+   "whether logged on or not" — that runs in Session 0 with no desktop and breaks headful Chrome).
+
 ## Notes
-- Headful Chrome needs an active desktop session — keep the laptop logged in (lock is fine,
-  but don't sign out). Disable sleep: **Settings → Power → Screen & sleep → never** on AC.
-- Logs print to stdout; to capture them, wrap with a small batch that redirects to a file,
-  or switch the action to `cmd /c "...python.exe -m leadsubmitter > logs\out.txt 2>&1"`.
+- The **canary will detect** a stranded/locked session (probes stop landing → auto-pause + alert),
+  but the steps above are the *prevention*; rely on detection only as the backstop.
+- Logs print to stdout; to capture them, switch the action to
+  `cmd /c "<repo>\.venv\Scripts\python.exe -m leadsubmitter config.toml > logs\out.txt 2>&1"`.
 ```
 
-- [ ] **Step 4: Run the manual live validation (one time, eyes-on)**
+- [ ] **Step 4: Run the Rung-1 go-live gate (one time, before enabling real leads)**
 
-This is a manual checklist, not an automated test — it re-confirms the proven path inside the finished service:
+Spec §7 gate — re-confirm the *shipping* profile beats v3 today, using the canary path end-to-end:
+
+1. Ensure `config.toml` + `.env` (IMAP creds for the catch-all destination mailbox) are set.
+2. Run: `python -m leadsubmitter --probe config.toml`
+3. Watch Chrome open and submit a `canary-xxxx@<your-domain>` probe; the command blocks, polling
+   IMAP, and prints **GO-LIVE GATE PASSED** when the funnel email lands (Inbox or Junk).
+4. If it prints **GO-LIVE GATE FAILED**, do NOT proceed — investigate or climb the trust ladder
+   (spec §3.5). Only start the real service after a PASS.
+
+- [ ] **Step 5: Run the manual live validation (one time, eyes-on)**
+
+A manual checklist (not an automated test) re-confirming a real lead flows through the finished service:
 
 1. Put one row in `data\leads\test.csv`:
    `first_name,email,consent` then `Service Test,<a-plain-address-you-watch>,true`
@@ -1825,7 +1910,7 @@ This is a manual checklist, not an automated test — it re-confirms the proven 
    `python -c "import sqlite3;print(sqlite3.connect('data/ledger.sqlite3').execute('select status,outcome from leads').fetchall())"`
 5. Restore pacing settings. Delete the test contact from the funnel.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
 git add README.md docs/ops/windows-task-scheduler.md .gitignore
@@ -1837,18 +1922,18 @@ git commit -m "docs: ops guide, README, runtime gitignore"
 ## Self-Review
 
 **Spec coverage** — every spec section maps to a task:
-- §0/§3 validated approach, warmed persistent profile → Task 7 (`launch_persistent_context`, `profile_dir`).
+- §0/§3 validated approach (Rung-1, no Google login), warmed persistent profile → Task 7 (`launch_persistent_context`, `profile_dir`); Rung-1 **go-live gate** → Task 11 `--probe`.
 - §4 components / boundaries → Tasks 4–10 (one component each, dependencies injected).
-- §5 lead contract + ledger states + idempotency (`pending/attempting/submitted/needs_review`) → Tasks 2, 5; recovery → Task 10.
+- §5 lead contract + `first_name` required + "Friend" fallback → Tasks 2, 7 (`effective_name`); ledger states + idempotency (`pending/attempting/submitted/needs_review`) → Tasks 2, 5; recovery → Task 10.
 - §6 submit flow + success = `/send?hash=` + honeypot empty → Task 7.
-- §7 stability: canary, pacing, auto-recovery, pause/alert, observability → Tasks 6, 8, 9, 10, 11.
-- §8 failure modes: silent drop→canary pause (Tasks 10/11), v2/error→`mark_failed` (Tasks 7/10), crash window→recovery (Task 10), dedupe/consent (Task 5).
+- §7 stability: canary (plain catch-all addr, Inbox+Junk IMAP, pinned sender) → Task 8; **≥2-consecutive-miss** auto-pause → Task 10 (`evaluate_canary_timeouts` + `consecutive_canary_misses`); pacing → Task 6; recovery/pause/observability → Tasks 9, 10; unattended-desktop + Task Scheduler → Task 12.
+- §8 failure modes: silent drop→canary threshold pause (Tasks 8/10), v2/error→`mark_failed` (Tasks 7/10), crash window→recovery (Task 10), dedupe/consent (Task 5).
 - §9 stack: Windows + native Chrome + SQLite + Telegram/email → Tasks 3, 7, 9, 12.
 - §10 confirmed selectors/keys → Task 7 constants.
-- §3.6 canary plain catch-all addressing (no plus) → Task 8 (`generate_probe_email`, asserted in test).
+- §3 decision 6 canary plain catch-all addressing (no plus) → Task 8 (`generate_probe_email`, asserted in test).
 
 **Placeholder scan:** no TBD/TODO; every code step contains complete, runnable code.
 
-**Type/name consistency:** `LeadStatus`/`Outcome`/`CanaryStatus`/`SubmitResult`/`LeadRecord` (Task 2) are used identically downstream; `submit`/`submit_raw`/`close` on the submitter match the fakes in Tasks 8 and 10; `add_canary_run`/`confirm_canary`/`pending_canaries`/`mark_canary_missed` (Task 5) match Canary (Task 8) and Service (Tasks 10/11); `can_submit_now`/`next_gap_seconds`/`within_active_hours` (Task 6) match Service usage; config attribute paths (`config.pacing.*`, `config.canary.*`, `config.paths.*`) match the dataclasses in Task 3.
+**Type/name consistency:** `LeadStatus`/`Outcome`/`CanaryStatus`/`SubmitResult`/`LeadRecord` (Task 2) are used identically downstream; `submit`/`submit_raw`/`close` on the submitter match the fakes in Tasks 8 and 10; `effective_name` (Task 7) is applied in both `fill_plan` and `_submit_fields`; `add_canary_run`/`confirm_canary`/`pending_canaries`/`mark_canary_missed`/`consecutive_canary_misses` (Task 5) match Canary (Task 8) and Service `evaluate_canary_timeouts` (Task 10); `can_submit_now`/`next_gap_seconds`/`within_active_hours` (Task 6) match Service usage; config attribute paths (`config.pacing.*`, `config.canary.miss_threshold/folders/confirm_timeout_seconds`, `config.paths.*`) match the dataclasses in Task 3. The canary-timeout evaluator is defined and tested in Task 10 (not Task 11), so no test references a not-yet-defined method.
 
-**Known intentional simplifications (YAGNI):** daily summary scheduling and resume-from-pause UX are minimal (manual investigation per spec §7 escalation); a single profile is used (spec's identity "trust ladder" rung-1, no Google login), with rung-2/3 left as documented future work, not built.
+**Known intentional simplifications (YAGNI):** daily summary scheduling and resume-from-pause UX are minimal (manual investigation per spec §7 escalation); a single profile is used (spec's identity "trust ladder" rung-1, no Google login), with rung-2/3 left as documented future work, not built; `--probe` go-live gate and the live submit test are IO glue verified manually, not unit-tested (we never spam the funnel in CI).
