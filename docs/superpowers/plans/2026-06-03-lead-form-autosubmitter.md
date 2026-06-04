@@ -6,7 +6,7 @@
 
 **Architecture:** A single long-running Python process orchestrates isolated components behind clean seams: a `LeadSource` (file drop) feeds a SQLite `Ledger` (dedupe + state machine); a `Scheduler` gates submissions to human pace; a Patchright `Submitter` drives native Windows Chrome through the proven flow (fill `first_name`/`email`/consent, leave `_name_` honeypot empty, success = `302 → /send?hash=`); a `Canary` submits plain catch-all addresses and confirms delivery via IMAP, auto-pausing on misses; a `Notifier` sends Telegram/email alerts. Pure logic (state transitions, pacing, success-classification, address generation) is unit-tested; the thin browser glue is exercised by an opt-in live test.
 
-**Tech Stack:** Python 3.13 (Windows), Patchright (`channel="chrome"`), SQLite (stdlib `sqlite3`), `tomllib`/`zoneinfo`/`imaplib`/`smtplib`/`urllib` (stdlib), pytest. Only third-party deps: `patchright`, `pytest`.
+**Tech Stack:** Python 3.11+ (3.13 validated on the operator's Windows box; `tomllib` requires ≥3.11), Patchright (`channel="chrome"`), SQLite (stdlib `sqlite3`), `tomllib`/`zoneinfo`/`imaplib`/`smtplib`/`urllib` (stdlib), pytest. Only third-party deps: `patchright`, `pytest`.
 
 **Spec:** `docs/superpowers/specs/2026-06-03-lead-form-autosubmitter-design.md`
 **Validation:** `spikes/submit_test/RESULT.md` (live spike — approach proven end-to-end)
@@ -797,6 +797,8 @@ class Ledger:
         return LeadStatus(r["status"]) if r else None
 
     def count_submitted_today(self) -> int:
+        # Keyed off last_attempt (set at mark_attempting); attempt and submit happen in the same
+        # tick, so for the daily-cap purpose this equals the submit day in all practical cases.
         today = self.clock().astimezone(self.tz).date().isoformat()
         rows = self.db.execute(
             "SELECT last_attempt FROM leads WHERE status=?",
@@ -1108,6 +1110,16 @@ class PatchrightSubmitter:
         el.click()
         el.type(text, delay=self.rng.randint(90, 160))
 
+    def _detect_v2_challenge(self, page) -> bool:
+        # Defensive: the spike found NO v2 fallback on this page, but if the v3 score drops a v2
+        # challenge widget could appear. Best-effort visible-widget check (spec §6/§8).
+        try:
+            return page.locator(
+                'iframe[src*="recaptcha"][src*="bframe"], iframe[title*="recaptcha challenge" i]'
+            ).count() > 0
+        except Exception:
+            return False
+
     def _submit_fields(self, first_name: str, email: str) -> SubmitResult:
         self._ensure_browser()
         page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
@@ -1129,12 +1141,19 @@ class PatchrightSubmitter:
             page.wait_for_timeout(5000)
             final_url = page.url
             outcome = classify_result(final_url, self.config.success_marker)
-            self._submits_since_restart += 1
-            if self._submits_since_restart >= self.config.pacing.browser_restart_every:
-                self.restart_browser()
-            return SubmitResult(outcome=outcome, final_url=final_url)
+            if outcome != Outcome.FORM_ACCEPTED and self._detect_v2_challenge(page):
+                outcome = Outcome.V2_CHALLENGE
+            result = SubmitResult(outcome=outcome, final_url=final_url)
         except Exception as exc:  # noqa: BLE001
             return SubmitResult(outcome=Outcome.ERROR, final_url=None, detail=str(exc))
+        # Restart is OUTSIDE the submit try so a restart failure cannot mask a real result.
+        self._submits_since_restart += 1
+        if self._submits_since_restart >= self.config.pacing.browser_restart_every:
+            try:
+                self.restart_browser()
+            except Exception:
+                pass
+        return result
 ```
 
 - [ ] **Step 4: Run test to verify it passes**
@@ -1325,7 +1344,7 @@ class Canary:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_canary.py -v`
-Expected: PASS (4 tests)
+Expected: PASS (3 tests)
 
 - [ ] **Step 5: Commit**
 
@@ -1503,16 +1522,17 @@ class FakeCanary:
     def poll_once(self): return ["canary-x@d.com"] if self.confirm else []
 
 
-def build(tmp_path, submitter, canary, leads=()):
-    L = Ledger(tmp_path / "l.db", clock=lambda: T, tz="America/Toronto")
+def build(tmp_path, submitter, canary, leads=(), clock=lambda: T):
+    L = Ledger(tmp_path / "l.db", clock=clock, tz="America/Toronto")
     for lead in leads:
         L.add_lead(lead)
     class Cfg:  # minimal shape used by Service
+        timezone = "America/Toronto"
         class pacing: active_start_hour=9; active_end_hour=21; daily_cap=30; \
             min_gap_seconds=1; max_gap_seconds=1; browser_restart_every=10
         class canary: every_n_leads = 2; miss_threshold = 2; confirm_timeout_seconds = 1200
     svc = Service(config=Cfg, ledger=L, leadsource=None, submitter=submitter,
-                  canary=canary, notifier=_Recorder(), clock=lambda: T,
+                  canary=canary, notifier=_Recorder(), clock=clock,
                   rng=random.Random(0))
     return svc, L
 
@@ -1538,6 +1558,27 @@ def test_tick_does_nothing_when_paused(tmp_path):
     svc.tick()
     assert sub.submitted == []
     assert L.get_status("a@x.com") == LeadStatus.PENDING
+
+
+def test_tick_skips_outside_local_active_hours(tmp_path):
+    # 06:00 UTC == 02:00 America/Toronto -> outside the 9–21 window even though it's daytime UTC.
+    # This locks in that the gate uses LOCAL time, not the UTC clock.
+    early = datetime(2026, 6, 3, 6, 0, tzinfo=timezone.utc)
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(),
+                   leads=[LeadRecord("A", "a@x.com", True)], clock=lambda: early)
+    svc.tick()
+    assert sub.submitted == []
+    assert L.get_status("a@x.com") == LeadStatus.PENDING
+
+
+def test_v2_challenge_pauses_and_alerts(tmp_path):
+    sub = FakeSubmitter(outcome=Outcome.V2_CHALLENGE)
+    svc, L = build(tmp_path, sub, FakeCanary(), leads=[LeadRecord("A", "a@x.com", True)])
+    svc.tick()
+    assert L.get_status("a@x.com") == LeadStatus.FAILED
+    assert L.is_paused() is True
+    assert any("v2" in a.lower() for a in svc.notifier.alerts)
 
 
 def test_single_canary_miss_warns_but_does_not_pause(tmp_path):
@@ -1579,6 +1620,7 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'leadsubmitter.service'
 ```python
 # src/leadsubmitter/service.py
 import time
+from zoneinfo import ZoneInfo
 from .models import Outcome
 from .scheduler import can_submit_now, next_gap_seconds
 
@@ -1609,9 +1651,11 @@ class Service:
             self.ledger.add_lead(lead)
 
     def tick(self):
-        now = self.clock()
+        # Active-hours/daily-cap must be evaluated in the configured LOCAL timezone, not UTC
+        # (the injected clock returns UTC). Convert before the gate.
+        now_local = self.clock().astimezone(ZoneInfo(self.config.timezone))
         count_today = self.ledger.count_submitted_today()
-        if not can_submit_now(now, count_today, self.config.pacing.daily_cap,
+        if not can_submit_now(now_local, count_today, self.config.pacing.daily_cap,
                               self.config.pacing.active_start_hour,
                               self.config.pacing.active_end_hour, self.ledger.is_paused()):
             return
@@ -1626,6 +1670,14 @@ class Service:
             self.ledger.mark_submitted(row.email_norm, result.outcome)
         else:
             self.ledger.mark_failed(row.email_norm, result.outcome, result.detail)
+            if result.outcome == Outcome.V2_CHALLENGE:
+                # A visible v2 challenge means the score dropped — fail safe (spec §6/§8).
+                self.ledger.set_paused(True, "v2 challenge appeared")
+                self.notifier.alert(
+                    "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
+                    "Investigate before resuming.")
+        # Canary cadence uses an in-memory counter (resets on restart — an accepted simplification;
+        # at worst it advances/delays one probe after a rare restart, which is immaterial).
         self._submits_since_canary += 1
         if self._submits_since_canary >= self.config.canary.every_n_leads:
             self._submits_since_canary = 0
@@ -1670,7 +1722,7 @@ class Service:
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `pytest tests/test_service.py -v`
-Expected: PASS (5 tests — submit, paused, single-miss-warn, two-miss-pause, recovery)
+Expected: PASS (7 tests — submit, paused, outside-hours, v2-pause, single-miss-warn, two-miss-pause, recovery)
 
 > Note: the canary timeout/threshold evaluator (`evaluate_canary_timeouts`) is defined here in
 > Task 10 (it's exercised by the two miss tests above) and wired into `run_forever`. Task 11 is
@@ -1802,7 +1854,7 @@ config.toml
 Submits consented leads into the Landingi funnel form past invisible reCAPTCHA v3,
 on the operator's Windows laptop, 24/7, with canary-based health monitoring.
 
-## Setup (Windows + Python 3.13 + Google Chrome already installed)
+## Setup (Windows + Python 3.11+ [3.13 on the operator's box] + Google Chrome already installed)
 1. `python -m venv .venv && .venv\Scripts\activate`
 2. `pip install -e .[dev]`
 3. `copy config.example.toml config.toml`  and edit it.
@@ -1926,8 +1978,8 @@ git commit -m "docs: ops guide, README, runtime gitignore"
 - §4 components / boundaries → Tasks 4–10 (one component each, dependencies injected).
 - §5 lead contract + `first_name` required + "Friend" fallback → Tasks 2, 7 (`effective_name`); ledger states + idempotency (`pending/attempting/submitted/needs_review`) → Tasks 2, 5; recovery → Task 10.
 - §6 submit flow + success = `/send?hash=` + honeypot empty → Task 7.
-- §7 stability: canary (plain catch-all addr, Inbox+Junk IMAP, pinned sender) → Task 8; **≥2-consecutive-miss** auto-pause → Task 10 (`evaluate_canary_timeouts` + `consecutive_canary_misses`); pacing → Task 6; recovery/pause/observability → Tasks 9, 10; unattended-desktop + Task Scheduler → Task 12.
-- §8 failure modes: silent drop→canary threshold pause (Tasks 8/10), v2/error→`mark_failed` (Tasks 7/10), crash window→recovery (Task 10), dedupe/consent (Task 5).
+- §7 stability: canary (plain catch-all addr, Inbox+Junk IMAP, pinned sender) → Task 8; **≥2-consecutive-miss** auto-pause → Task 10 (`evaluate_canary_timeouts` + `consecutive_canary_misses`); pacing **in configured local tz** (`tick` converts before the active-hours gate) → Tasks 6, 10; recovery/pause/observability → Tasks 9, 10; unattended-desktop + Task Scheduler → Task 12.
+- §8 failure modes: silent drop→canary threshold pause (Tasks 8/10), **`v2_challenge`→detect (Task 7 `_detect_v2_challenge`) + pause+alert (Task 10)**, error→`mark_failed` (Tasks 7/10), crash window→recovery (Task 10), dedupe/consent (Task 5).
 - §9 stack: Windows + native Chrome + SQLite + Telegram/email → Tasks 3, 7, 9, 12.
 - §10 confirmed selectors/keys → Task 7 constants.
 - §3 decision 6 canary plain catch-all addressing (no plus) → Task 8 (`generate_probe_email`, asserted in test).
