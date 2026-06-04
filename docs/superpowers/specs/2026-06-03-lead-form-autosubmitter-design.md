@@ -13,7 +13,16 @@ The riskiest assumption was tested end-to-end before planning. See
 
 - ✅ **reCAPTCHA v3 passed end-to-end:** a lead submitted via **native Windows Chrome (Patchright,
   `channel="chrome"`, headful)** from the home **Bell residential IP**, at human typing pace,
-  **landed as a real contact in the funnel dashboard** — no solver, no proxy, first try.
+  **landed as a real contact in the funnel dashboard** (operator-confirmed) — no solver, no proxy,
+  first try.
+- ℹ️ **What identity the spike actually used (important for the trust ladder, §3.5):** the Chrome
+  *binary* was used with a **fresh, dedicated `userdata/` profile that was NOT logged into any
+  Google account** — i.e. essentially **Rung 1**, and not even warmed. (Submitting the value
+  `srastgou@gmail.com` as a *lead* is just a form field; it does not log the browser into Google.)
+  So the shipping default (Rung 1, no Google login) is the configuration that was validated — and
+  it passed even unwarmed, which is encouraging. Warming is upside, not a precondition. A one-time
+  **Rung-1 go-live canary gate** (§7) re-confirms this from the production profile before real
+  leads flow.
 - ✅ **Confirmed mechanics:** invisible reCAPTCHA v3, site key
   `6LdKrHsjAAAAABdQ3WpMFH24cXPVkm1YA-KQWjW-`, token via hidden input `g-recaptchav3-token` minted
   **at submit**; honeypot `_name_` must stay empty; success = **`302 → /send?hash=…`**; funnel
@@ -33,8 +42,9 @@ sourced from cheap Meta lead-form ads) and submit them into the public Landingi 
 form at `https://www.baharehvajed.ca/` so that each submission triggers the downstream
 Enagic-managed funnel. The funnel only starts when a name/email is submitted through that form,
 and the form is protected by Google reCAPTCHA v3. The objective is to do this **reliably, 24/7,
-cheaply, and faithfully to how a human would do it** — and, critically, to **know within minutes
-when it stops working** so no ad spend is wasted submitting into a black hole.
+cheaply, and faithfully to how a human would do it** — and, critically, to **detect within the
+canary's confirm window (≈tens of minutes, see §7) when it stops working** so no ad spend is wasted
+submitting into a black hole.
 
 ### Why this exists (business context)
 Meta lead-form leads are far cheaper than website-conversion leads. The funnel won't start
@@ -46,8 +56,9 @@ public page.
 ### Authorization & risk acknowledgement
 - The leads, the funnel, and the business are the operator's own; the leads opted in via Meta.
 - Because the site/funnel is operated by a managed service, automated submission **may conflict
-  with that provider's terms** (a contractual risk the operator accepts, not a legal/third-party
-  issue). Worth a glance at the service agreement.
+  with that provider's terms** (a contractual risk **the operator owns and explicitly accepts**,
+  not a legal/third-party issue). No engineering action follows from this; it is acknowledgement
+  only.
 - This is automation of an authorized, first-party business process with consented leads.
 
 ---
@@ -179,14 +190,18 @@ browsers; the Monitor is the only part that judges success. Boundaries are narro
 ### Lead record (the `LeadSource` contract)
 ```
 LeadRecord {
-  first_name: string        # may be unused if the live form is email-only (verify at build time)
-  email:      string        # required; normalized + lowercased for dedupe
+  first_name: string        # REQUIRED — the form has a first_name field (confirmed by spike, §10)
+  email:      string        # required; normalized + lowercased for dedupe; NO plus-addressing (§0)
   consent:    boolean       # MUST be true to submit — reflects the lead's real opt-in in Meta
   source_id:  string?       # optional upstream id for traceability
 }
 ```
 - Only `consent == true` records are eligible (the form has a consent checkbox; we honor the real
   opt-in).
+- `first_name` is **required for submission.** If an incoming lead has an empty/missing name, the
+  Submitter falls back to a neutral default (`"Friend"`) rather than submitting a blank name — a
+  blank name field could fail validation or create a junk-looking contact. (Real Meta lead-form
+  leads carry a name, so this is an edge guard, not the norm.)
 - Dedupe key: normalized email. A given email is submitted **at most once, ever**.
 
 ### Ledger (SQLite) — tables (indicative)
@@ -194,7 +209,9 @@ LeadRecord {
   last_outcome)`
   - `status` ∈ {`pending`, `attempting`, `submitted`, `failed`, `needs_review`,
     `skipped_no_consent`, `duplicate`}
-  - `last_outcome` ∈ {`form_accepted`, `v2_challenge`, `error`, `paused`} (page-observed only)
+  - `last_outcome` ∈ {`form_accepted`, `rejected`, `v2_challenge`, `error`} — the **page-observed
+    result of the last submit attempt** (distinct from `status`, the lead's lifecycle state, and
+    from the system-wide `paused` flag, which lives in a separate `service_state` row, not here)
 - `canary_runs(id PK, sent_at, probe_email, confirmed_at, status)`
   - `probe_email` is **unique per run** (fresh catch-all address — see §3.6), never reused
   - `status` ∈ {`pending`, `confirmed`, `missed`}
@@ -217,10 +234,13 @@ for **at-most-once** and never silently re-submit:
 > canary.
 
 ### Config / secrets (local, gitignored `.env` + `config.toml`)
-- Target URL, field selectors (resilient, by name/type), active-hours window, daily cap, pacing
-  jitter ranges, browser-restart interval.
-- Canary: probe email address, IMAP host/user/password, expected funnel-sender match, confirm
-  timeout.
+- Target URL, `success_marker` (`/send?hash=`), field selectors (resilient, by name/type),
+  active-hours window, daily cap, pacing jitter ranges, browser-restart interval.
+- Canary: catch-all `domain`, **`sender_match` (default `baharehvajed.com`)**, IMAP host + the
+  **destination-mailbox** user/password (note: a Cloudflare-Email-Routing catch-all *forwards* to a
+  real mailbox such as Gmail/Fastmail — the IMAP creds are for *that* mailbox), folders to search
+  (**Inbox + Junk**), `confirm_timeout_seconds` (≈1200), `every_n_leads` (≈8), and
+  `miss_threshold` (≈2 consecutive misses before auto-pause).
 - Notifier: Telegram bot token + chat id (or SMTP creds).
 - Identity rung (1/2/3) and, if rung 2/3, the Google profile reference.
 
@@ -231,7 +251,7 @@ for **at-most-once** and never silently re-submit:
 All steps run from the home residential IP using the **single warmed Chrome profile**.
 
 1. **Eligibility & dedupe.** Pull next eligible lead (consent true, not already in ledger as
-   submitted/duplicate). Mark `in-progress`.
+   submitted/duplicate). Mark `attempting` (committed before submit — see §5 idempotency).
 2. **Open the warmed profile context.** Persistent user-data-dir (cookies/history intact),
    Patchright + **native Windows Chrome** (`channel="chrome"`), **headful on the real desktop**
    (headless is detectable; no Xvfb needed on Windows).
@@ -262,27 +282,53 @@ is driving) is not a signal v3 can observe when behavior is human-paced.
 
 ## 7. Stability & monitoring ("production-ready 24/7")
 
+- **Rung-1 go-live gate (one-time, before any real lead).** From the *production* Chrome profile
+  (fresh, no Google login — the validated Rung-1 config, §0/§3.5), run a single canary probe and
+  confirm it lands via IMAP. Only then does real-lead submission begin. If it fails, do NOT submit
+  real leads — climb the trust ladder (§3.5) or investigate. This closes the gap between "the spike
+  proved the mechanism" and "the shipping profile works today."
 - **Profile warm-up.** Before going live and periodically, the profile browses normally so it
-  carries real cookies/history → higher v3 trust from day one. (Rung-2 adds a dedicated Google
-  login during warm-up.)
-- **Canary.** Interleaved with real traffic at a realistic cadence, submit a **fresh unique**
-  operator-owned address (catch-all domain → one inbox; see §3.6) — a **plain** unique local-part,
-  NEVER plus-addressing (§0) — so every probe is a net-new, accepted funnel contact; an IMAP
-  watcher confirms the funnel email arrives within a timeout. Pass →
-  healthy. Miss past threshold → **auto-pause real sends + alert** (so breakage costs minutes, not
-  weeks). *Known cost:* each canary adds one junk contact to the funnel — acceptable at a few/day,
-  but real, and a reason to keep canary cadence modest.
+  carries real cookies/history → higher v3 trust. (Spike showed even an *unwarmed* Rung-1 profile
+  passed, so warm-up is upside, not a precondition. Rung-2 adds a dedicated Google login.)
+- **Canary.** Interleaved with real traffic, submit a **fresh unique** operator-owned address
+  (catch-all domain → one inbox; see §3.6) — a **plain** unique local-part, NEVER plus-addressing
+  (§0) — so every probe is a net-new, accepted funnel contact. An IMAP watcher confirms the funnel
+  email arrives.
+  - **Sender match:** the funnel invitation comes from **`info@baharehvajed.com`** (note `.com`,
+    even though the site is `.ca` — confirmed by spike). Match on that sender.
+  - **Search Inbox AND Junk/Spam.** A delivered-but-spam-foldered email must count as a PASS, or
+    the canary will false-pause the whole pipeline. (Whitelisting the sender in the catch-all
+    mailbox is the belt-and-suspenders fix.)
+  - **Defaults (all config-overridable, §5):** cadence ≈ every **8 real submits**;
+    `confirm_timeout` ≈ **20 min** (measure real funnel latency on first runs and tune);
+    **auto-pause only after ≥2 consecutive canary misses** — a single miss can be transient email
+    delay, so one miss alerts (warning) and the second consecutive miss pauses. This balances
+    "detect within minutes" against false pauses and funnel pollution (each canary = one junk
+    contact, so cadence stays modest).
 - **Idempotency.** SQLite ledger dedupes by email; state survives restarts and power cuts. A lead
   interrupted mid-submit (`attempting`) is moved to `needs_review` on recovery and **never
   auto-resubmitted** (§5) — at-most-once, by design.
 - **Human pacing.** Active daytime hours only, jittered inter-lead gaps, soft daily cap,
   day-to-day variance (never exactly N at the same clock times).
-- **Auto-recovery.** Windows Task Scheduler/NSSM keeps the service alive across crashes/reboots
-  (run at logon, restart on failure); transient errors (network, timeout, selector miss) retry with
-  capped backoff; browser restarts every N leads.
-- **Resilience to outages.** On internet drop or box reboot, the service resumes from the ledger;
+- **Unattended Windows desktop (required for headful Chrome).** Headful Chrome needs a *live
+  interactive desktop session*, so the laptop must: (a) **auto-logon** the operator's user on boot;
+  (b) **never lock / sleep / turn off the display** on AC power (Settings → Power, and
+  `powercfg /change` for monitor/standby = 0); (c) defer forced **Windows Update** reboots
+  (configure active hours / pause). The Task Scheduler action runs **in the interactive session**
+  ("run only when user is logged on"), NOT Session 0 ("run whether logged on or not" has no
+  desktop and breaks headful Chrome). Without this, a reboot strands Windows at the lock screen
+  and the service silently stops — the canary would catch it, but prevention is the point.
+- **Auto-recovery.** Windows Task Scheduler keeps the service alive across crashes (restart on
+  failure) and re-launches at logon after a reboot (paired with auto-logon above); transient errors
+  (network, timeout, selector miss) retry with capped backoff; browser restarts every N leads.
+- **Resilience to outages.** On internet drop or reboot, the service resumes from the ledger;
   no `pending` lead is lost and no `submitted`/`attempting` lead is auto-resent. Power loss
   mid-submit → the lead is `attempting` → becomes `needs_review` for a human decision.
+- **Score-drift is operator-in-the-loop, not self-healing.** If v3 trust gradually decays below
+  threshold, the canary trips and the system **fails safe by pausing and alerting** — it then
+  *waits for a human* to climb the trust ladder / reset the profile / enable a fallback (§8). The
+  conservative standing throttle (daily cap ≪ any real limit, long human gaps) is cheap insurance
+  given the tiny volume. This is acceptable but explicit: no silent self-remediation.
 - **Observability.** Local rotating logs + a daily summary to the Notifier (eligible / submitted /
   form_accepted / canary status / pauses).
 - **Escalation policy.** `v2_challenge` or repeated canary misses → auto-pause + alert. Operator
@@ -296,7 +342,7 @@ is driving) is not a signal v3 can observe when behavior is human-paced.
 |---|---|---|
 | v3 score drops, silent backend discard | **Canary email never arrives** (primary, authoritative) | Auto-pause real sends, alert; consider trust-ladder climb |
 | reCAPTCHA v2 challenge shown | Submitter sees challenge widget — *only if a v2 fallback is configured*; absent that, low score is silent (see canary row) | Record `v2_challenge`, pause, alert (optional solver/CUA fallback, off by default) |
-| v3 token expired before submit | Submission fails / no `/send?hash=` redirect after a long dwell | Low risk — spike confirmed the token is minted **at submit** (§6 step 4); defensively keep dwell well under ~2 min |
+| v3 token expired before submit | Submission fails / no `/send?hash=` redirect after a long dwell | Low risk — spike confirmed the token is minted **at submit** (§6 step 4); defensively keep dwell well under the reCAPTCHA v3 token TTL (~120 s) |
 | Crash between submit and DB write | Lead left in `attempting` on restart | Move to `needs_review`; never auto-resubmit (§5) |
 | Landingi DOM/form change | Selector miss / no thank-you state | Retry w/ resilient selectors; if persistent, alert; optional vision fallback to self-heal |
 | Profile flagged/burned | Canary misses despite real browser | Reset to fresh warmed profile (one command); climb ladder if needed |
@@ -367,8 +413,8 @@ All previously-open items were answered live (`spikes/submit_test/RESULT.md`):
 
 - Eligible, consented leads are submitted at human pace, deduped, with state durable across
   restarts and power loss.
-- The canary reliably confirms backend acceptance end-to-end and **auto-pauses + alerts within
-  minutes** when acceptance stops.
+- The canary reliably confirms backend acceptance end-to-end and **auto-pauses + alerts within the
+  confirm window** (≈tens of minutes, after ≥2 consecutive misses — §7) when acceptance stops.
 - The system runs unattended 24/7 on the operator's Windows laptop, recovering automatically from
   crashes, reboots, and connectivity blips.
 - No paid **anti-bot** services required at the target volume (solver/proxy remain optional

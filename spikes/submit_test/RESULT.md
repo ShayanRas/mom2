@@ -45,7 +45,14 @@ typing. Honeypot left empty.
 - `out/report.json` — full network/event log
 - `out/01_loaded.png`, `out/02_filled.png`, `out/03_after.png` — before/fill/after screenshots
 
-## Caveat
-Page-level success (302 → funnel send page) is strong evidence of acceptance, but the authoritative
-signal is the operator's **dashboard** showing the new contact + the invitation email going out.
-Confirmation pending from operator.
+## Confirmation (operator-verified)
+Page-level success (302 → funnel send page) is only strong *evidence*; the authoritative signal is
+the operator's **dashboard**. The operator **confirmed** that Run 2 (`srastgou@gmail.com`) appeared
+as a new contact and the funnel triggered. Run 1 (the `+alias`) did **not** appear → email-validity
+gate, not a captcha failure. End-to-end path is therefore verified.
+
+## Identity config used by the spike (for the trust ladder)
+The browser used the Chrome **binary** (`channel="chrome"`) with a **fresh dedicated `userdata/`
+profile that was NOT logged into any Google account** (and not warmed) — i.e. essentially **Rung 1**
+of the spec's trust ladder. Submitting `srastgou@gmail.com` as a *lead value* does not log the
+browser into Google. So the shipping default (Rung 1, no Google login) is what passed.
