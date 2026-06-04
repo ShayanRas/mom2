@@ -1,0 +1,115 @@
+# src/leadsubmitter/service.py
+import time
+from zoneinfo import ZoneInfo
+from .models import Outcome, LeadStatus
+from .scheduler import can_submit_now, next_gap_seconds
+
+
+class Service:
+    def __init__(self, config, ledger, leadsource, submitter, canary, notifier, clock, rng):
+        self.config = config
+        self.ledger = ledger
+        self.leadsource = leadsource
+        self.submitter = submitter
+        self.canary = canary
+        self.notifier = notifier
+        self.clock = clock
+        self.rng = rng
+        self._submits_since_canary = 0
+        self._last_summary_day = None
+
+    def startup_recovery(self):
+        recovered = self.ledger.recover_attempting()
+        if recovered:
+            self.notifier.alert(
+                f"Startup recovery: {len(recovered)} lead(s) moved to needs_review "
+                f"(interrupted mid-submit, NOT auto-resubmitted): {', '.join(recovered)}")
+
+    def ingest(self):
+        if not self.leadsource:
+            return
+        for lead in self.leadsource.fetch():
+            self.ledger.add_lead(lead)
+
+    def tick(self):
+        # Active-hours/daily-cap must be evaluated in the configured LOCAL timezone, not UTC
+        # (the injected clock returns UTC). Convert before the gate.
+        now_local = self.clock().astimezone(ZoneInfo(self.config.timezone))
+        count_today = self.ledger.count_submitted_today()
+        if not can_submit_now(now_local, count_today, self.config.pacing.daily_cap,
+                              self.config.pacing.active_start_hour,
+                              self.config.pacing.active_end_hour, self.ledger.is_paused()):
+            return
+        row = self.ledger.next_pending()
+        if row is None:
+            return
+        self.ledger.mark_attempting(row.email_norm)     # committed BEFORE submit (at-most-once)
+        from .models import LeadRecord
+        result = self.submitter.submit(
+            LeadRecord(row.first_name, row.email, True, row.source_id))
+        if result.outcome == Outcome.FORM_ACCEPTED:
+            self.ledger.mark_submitted(row.email_norm, result.outcome)
+        else:
+            self.ledger.mark_failed(row.email_norm, result.outcome, result.detail)
+            if result.outcome == Outcome.V2_CHALLENGE:
+                # A visible v2 challenge means the score dropped — fail safe (spec §6/§8).
+                self.ledger.set_paused(True, "v2 challenge appeared")
+                self.notifier.alert(
+                    "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
+                    "Investigate before resuming.")
+        # Canary cadence uses an in-memory counter (resets on restart — an accepted simplification;
+        # at worst it advances/delays one probe after a rare restart, which is immaterial).
+        self._submits_since_canary += 1
+        if self._submits_since_canary >= self.config.canary.every_n_leads:
+            self._submits_since_canary = 0
+            self.canary.send_probe()
+
+    def evaluate_canary_timeouts(self, timeout_seconds: int):
+        """Mark overdue pending probes as missed; pause only after >=miss_threshold
+        CONSECUTIVE misses (a single miss is likely transient email delay — spec §7)."""
+        from datetime import datetime, timezone
+        now = self.clock().astimezone(timezone.utc)
+        newly_missed = False
+        for run in self.ledger.pending_canaries():
+            sent = datetime.fromisoformat(run["sent_at"])
+            if (now - sent).total_seconds() >= timeout_seconds:
+                self.ledger.mark_canary_missed(run["id"])
+                newly_missed = True
+        if not newly_missed:
+            return
+        misses = self.ledger.consecutive_canary_misses()
+        threshold = self.config.canary.miss_threshold
+        if misses >= threshold:
+            self.ledger.set_paused(True, f"canary missed x{misses}")
+            self.notifier.alert(
+                f"PAUSED after {misses} consecutive canary misses — submissions may be silently "
+                f"dropped. Investigate before resuming.")
+        else:
+            self.notifier.alert(
+                f"WARNING: canary miss {misses}/{threshold} (possibly transient email delay). "
+                f"Will auto-pause at {threshold}.")
+
+    def maybe_send_daily_summary(self, now_local):
+        day = now_local.date().isoformat()
+        if self._last_summary_day == day:
+            return
+        self._last_summary_day = day
+        self.notifier.summary({
+            "submitted_today": self.ledger.count_submitted_today(),
+            "total_submitted": self.ledger.total_submitted(),
+            "pending": self.ledger.count_status(LeadStatus.PENDING),
+            "needs_review": self.ledger.count_status(LeadStatus.NEEDS_REVIEW),
+            "paused": self.ledger.is_paused(),
+        })
+
+    def run_forever(self, sleep=time.sleep):
+        self.startup_recovery()
+        while True:
+            now_local = self.clock().astimezone(ZoneInfo(self.config.timezone))
+            self.maybe_send_daily_summary(now_local)
+            self.ingest()
+            self.canary.poll_once()
+            self.evaluate_canary_timeouts(self.config.canary.confirm_timeout_seconds)
+            self.tick()
+            sleep(next_gap_seconds(self.rng, self.config.pacing.min_gap_seconds,
+                                   self.config.pacing.max_gap_seconds))
