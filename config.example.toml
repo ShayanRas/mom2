@@ -1,0 +1,30 @@
+# config.example.toml  (copy to config.toml and edit)
+target_url = "https://www.baharehvajed.ca/"
+success_marker = "/send?hash="
+timezone = "America/Toronto"
+
+[paths]
+leads_dir = "data/leads"            # drop CSV/JSONL lead files here
+processed_dir = "data/processed"    # consumed files are moved here
+db_path = "data/ledger.sqlite3"
+profile_dir = "data/chrome-profile" # persistent warmed Chrome profile
+
+[pacing]
+active_start_hour = 9               # only submit 09:00–21:00 local
+active_end_hour = 21
+daily_cap = 30
+min_gap_seconds = 120              # human gap between leads
+max_gap_seconds = 900
+browser_restart_every = 10         # restart Chrome every N submits
+
+[canary]
+domain = "canary.yourdomain.com"   # catch-all -> one inbox; PLAIN local-parts only
+sender_match = "baharehvajed.com"  # funnel sender (info@baharehvajed.com — note .com)
+confirm_timeout_seconds = 1200     # ~20 min; measure real funnel latency and tune
+every_n_leads = 8                  # run a canary roughly every N real submits
+miss_threshold = 2                 # consecutive misses before auto-pause (1 miss = warning)
+folders = ["INBOX", "Junk"]        # search both so a spam-foldered email still PASSES
+imap_host = "imap.yourmail.com"    # the DESTINATION mailbox the catch-all forwards to
+
+[notifier]
+kind = "telegram"                  # console | telegram | email
