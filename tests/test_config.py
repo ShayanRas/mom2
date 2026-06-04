@@ -57,3 +57,21 @@ def test_missing_secret_is_empty_string(tmp_path):
     cfg_file.write_text(TOML)
     cfg = load_config(cfg_file)
     assert cfg.canary.imap_password == ""
+
+def test_load_env_file_sets_missing_vars(tmp_path, monkeypatch):
+    from leadsubmitter.config import load_env_file
+    monkeypatch.delenv("LS_TEST_SECRET", raising=False)
+    monkeypatch.delenv("LS_OTHER", raising=False)
+    env = tmp_path / ".env"
+    env.write_text('LS_TEST_SECRET="hunter2"\n# a comment\n\nLS_OTHER=plain\n')
+    load_env_file(env)
+    assert os.environ["LS_TEST_SECRET"] == "hunter2"
+    assert os.environ["LS_OTHER"] == "plain"
+
+def test_load_env_file_does_not_override_real_env(tmp_path, monkeypatch):
+    from leadsubmitter.config import load_env_file
+    monkeypatch.setenv("LS_TEST_SECRET2", "real")
+    env = tmp_path / ".env"
+    env.write_text("LS_TEST_SECRET2=fromfile\n")
+    load_env_file(env)
+    assert os.environ["LS_TEST_SECRET2"] == "real"

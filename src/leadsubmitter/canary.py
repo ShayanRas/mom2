@@ -33,7 +33,7 @@ class ImapInboxReader:
                 typ, _ = conn.select(folder)
                 if typ != "OK":
                     continue                      # folder may not exist on this provider
-                typ, data = conn.search(None, "TO", address, "FROM", sender_match)
+                typ, data = conn.search(None, "TO", f'"{address}"', "FROM", f'"{sender_match}"')
                 if typ == "OK" and data and data[0].split():
                     return True
             return False

@@ -1,6 +1,7 @@
 # tests/test_service.py
 import random
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from leadsubmitter.service import Service
 from leadsubmitter.ledger import Ledger
 from leadsubmitter.models import LeadRecord, Outcome, LeadStatus, SubmitResult
@@ -111,3 +112,15 @@ def test_startup_recovery_flags_attempting(tmp_path):
     svc.startup_recovery()
     assert L.get_status("a@x.com") == LeadStatus.NEEDS_REVIEW
     assert any("needs_review" in a.lower() or "recover" in a.lower() for a in svc.notifier.alerts)
+
+
+def test_daily_summary_sent_once_per_local_day(tmp_path):
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary())
+    d1 = datetime(2026, 6, 3, 10, tzinfo=ZoneInfo("America/Toronto"))
+    svc.maybe_send_daily_summary(d1)
+    svc.maybe_send_daily_summary(d1)                 # same day -> no second summary
+    assert len(svc.notifier.summaries) == 1
+    d2 = datetime(2026, 6, 4, 10, tzinfo=ZoneInfo("America/Toronto"))
+    svc.maybe_send_daily_summary(d2)                 # new day -> another summary
+    assert len(svc.notifier.summaries) == 2

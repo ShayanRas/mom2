@@ -59,6 +59,23 @@ class Config:
     notifier: NotifierCfg
 
 
+def load_env_file(path=".env") -> None:
+    """Minimal .env loader (no third-party dep): set KEY=VALUE lines into os.environ
+    without overriding variables already present in the real environment."""
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
 def load_config(path: Path) -> Config:
     data = tomllib.loads(Path(path).read_text())
     p = data["paths"]

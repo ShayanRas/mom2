@@ -142,6 +142,11 @@ class Ledger:
         return self.db.execute("SELECT COUNT(*) c FROM leads WHERE status=?",
                                (LeadStatus.SUBMITTED.value,)).fetchone()["c"]
 
+    def count_status(self, status) -> int:
+        value = status.value if hasattr(status, "value") else status
+        return self.db.execute("SELECT COUNT(*) c FROM leads WHERE status=?",
+                               (value,)).fetchone()["c"]
+
     # ---- pause flag ----
     def set_paused(self, paused: bool, reason: str = ""):
         self.db.execute("INSERT INTO service_state(key, value) VALUES('paused', ?)"

@@ -1,7 +1,7 @@
 # src/leadsubmitter/service.py
 import time
 from zoneinfo import ZoneInfo
-from .models import Outcome
+from .models import Outcome, LeadStatus
 from .scheduler import can_submit_now, next_gap_seconds
 
 
@@ -16,6 +16,7 @@ class Service:
         self.clock = clock
         self.rng = rng
         self._submits_since_canary = 0
+        self._last_summary_day = None
 
     def startup_recovery(self):
         recovered = self.ledger.recover_attempting()
@@ -88,9 +89,24 @@ class Service:
                 f"WARNING: canary miss {misses}/{threshold} (possibly transient email delay). "
                 f"Will auto-pause at {threshold}.")
 
+    def maybe_send_daily_summary(self, now_local):
+        day = now_local.date().isoformat()
+        if self._last_summary_day == day:
+            return
+        self._last_summary_day = day
+        self.notifier.summary({
+            "submitted_today": self.ledger.count_submitted_today(),
+            "total_submitted": self.ledger.total_submitted(),
+            "pending": self.ledger.count_status(LeadStatus.PENDING),
+            "needs_review": self.ledger.count_status(LeadStatus.NEEDS_REVIEW),
+            "paused": self.ledger.is_paused(),
+        })
+
     def run_forever(self, sleep=time.sleep):
         self.startup_recovery()
         while True:
+            now_local = self.clock().astimezone(ZoneInfo(self.config.timezone))
+            self.maybe_send_daily_summary(now_local)
             self.ingest()
             self.canary.poll_once()
             self.evaluate_canary_timeouts(self.config.canary.confirm_timeout_seconds)

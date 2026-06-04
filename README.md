@@ -14,6 +14,7 @@ on the operator's Windows laptop, 24/7, with canary-based health monitoring.
 - **Go-live gate (run first, once):** `python -m leadsubmitter --probe config.toml` — sends one
   canary and blocks until it lands; only start the service after **GO-LIVE GATE PASSED**.
 - Foreground (testing): `python -m leadsubmitter config.toml`
+- Resume after a pause: `python -m leadsubmitter --resume config.toml`
 - 24/7 service: see `docs/ops/windows-task-scheduler.md` (incl. required unattended-desktop setup)
 
 ## Lead input
@@ -23,9 +24,9 @@ rows are submitted. **Do not use plus-addressed emails** — the funnel rejects 
 
 ## Health
 A canary submits a plain unique address on your catch-all domain every few leads and
-confirms the funnel email via IMAP. If it stops arriving, the service **auto-pauses and
-alerts** you. Resume by fixing the issue and clearing the pause (`paused=0` is set by a
-successful canary, or restart after investigation).
+confirms the funnel email via IMAP. If it stops arriving, the service **auto-pauses and alerts**
+you. **Resume is manual** (operator-in-the-loop): after investigating, run
+`python -m leadsubmitter --resume config.toml` to clear the pause.
 
 ## Tests
 - `pytest`                 # unit tests (no browser, no network)

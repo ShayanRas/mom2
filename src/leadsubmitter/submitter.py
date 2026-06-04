@@ -1,5 +1,4 @@
 # src/leadsubmitter/submitter.py
-import time
 from typing import Optional
 
 from .models import LeadRecord, Outcome, SubmitResult

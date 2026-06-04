@@ -1,5 +1,4 @@
 # src/leadsubmitter/notifier.py
-import json
 import smtplib
 import urllib.parse
 import urllib.request

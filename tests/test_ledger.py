@@ -69,3 +69,12 @@ def test_consecutive_canary_misses_counts_trailing_misses(tmp_path):
     assert L.consecutive_canary_misses() == 2
     L.add_canary_run("d@d.com"); L.confirm_canary("d@d.com")   # a confirm resets the streak
     assert L.consecutive_canary_misses() == 0
+
+def test_count_status(tmp_path):
+    L = make_ledger(tmp_path)
+    L.add_lead(LeadRecord("A", "a@x.com", True))
+    L.add_lead(LeadRecord("B", "b@x.com", True))
+    assert L.count_status(LeadStatus.PENDING) == 2
+    L.mark_attempting("a@x.com"); L.mark_submitted("a@x.com", Outcome.FORM_ACCEPTED)
+    assert L.count_status(LeadStatus.PENDING) == 1
+    assert L.count_status(LeadStatus.SUBMITTED) == 1

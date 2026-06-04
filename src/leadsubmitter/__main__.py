@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .config import load_config
+from .config import load_config, load_env_file
 from .ledger import Ledger
 from .leadsource import FileLeadSource
 from .submitter import PatchrightSubmitter
@@ -46,12 +46,18 @@ def run_probe(cfg, canary, poll_every=30) -> int:
 def main(argv=None):
     argv = list(argv if argv is not None else sys.argv[1:])
     probe_mode = "--probe" in argv
-    argv = [a for a in argv if a != "--probe"]
+    resume_mode = "--resume" in argv
+    argv = [a for a in argv if a not in ("--probe", "--resume")]
     config_path = argv[0] if argv else "config.toml"
+    load_env_file()                      # load .env secrets BEFORE reading config
     cfg = load_config(Path(config_path))
 
     service, submitter, canary, cfg = _build(cfg)
     try:
+        if resume_mode:
+            service.ledger.set_paused(False, "manual resume")
+            print("[resume] pause cleared — real submissions will resume on the next tick.")
+            return 0
         if probe_mode:
             return run_probe(cfg, canary)
         service.run_forever()
