@@ -22,6 +22,37 @@ Drop `*.csv` (`first_name,email,consent`) or `*.jsonl` files into `data\leads\`.
 Consumed files move to `data\processed\`. Emails are deduped forever; only `consent=true`
 rows are submitted. **Do not use plus-addressed emails** — the funnel rejects them.
 
+## Meta lead source
+With a `[meta]` section in `config.toml`, the service polls the Page's lead-form ads
+every `poll_seconds` and submits new leads as they arrive — expect **~1–2.5 min** from
+form submit to funnel signup. Submission is **24/7** (no active-hours window); the
+`min_gap_seconds`–`max_gap_seconds` pacing applies only **between consecutive
+submissions** (burst pacing) — an idle queue submits immediately.
+
+**Token (System User — does not expire):** Business Settings → System Users → Add →
+assign the Facebook Page as an asset → Generate New Token with `leads_retrieval`,
+`pages_show_list`, `pages_read_engagement`, `pages_manage_ads`. Put it in `.env` as
+`META_ACCESS_TOKEN`.
+
+**Config:**
+```toml
+[meta]
+page_id = "YOUR_FACEBOOK_PAGE_ID"
+api_version = "v23.0"
+poll_seconds = 60
+failure_alert_threshold = 5
+```
+
+**Migrating an existing `config.toml`:** delete `active_start_hour`/`active_end_hour`,
+set `max_gap_seconds = 300`, add the `[meta]` section.
+
+**Reconcile (safety net):** download the lead sheet (CSV/XLSX export) yourself, then:
+```
+python -m leadsubmitter reconcile leads.xlsx config.toml --dry-run   # preview
+python -m leadsubmitter reconcile leads.xlsx config.toml             # enqueue missing
+```
+Already-known emails are skipped; missing leads are enqueued for the running service.
+
 ## Health
 A canary submits a plain unique address on your catch-all domain every few leads and
 confirms the funnel email via IMAP. If it stops arriving, the service **auto-pauses and alerts**
@@ -31,3 +62,9 @@ you. **Resume is manual** (operator-in-the-loop): after investigating, run
 ## Tests
 - `pytest`                 # unit tests (no browser, no network)
 - `pytest -m live`         # opt-in: submits a real lead (set LS_LIVE_EMAIL first)
+- `pytest -m live tests/test_metasource_live.py`  # opt-in: real Graph API
+  (set META_ACCESS_TOKEN and LS_META_PAGE_ID first)
+
+## Known limitations
+- `ImapInboxReader` opens `IMAP4_SSL` without a socket timeout — a stalled IMAP
+  connection could hang the submitter thread until the connection drops.
