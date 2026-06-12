@@ -147,6 +147,12 @@ SELECT-then-INSERT races and the loser crashes with `IntegrityError`:
 (Existing dedupe tests in `test_ledger.py` keep passing — same observable behavior,
 now race-free.)
 
+Also make `next_pending` deterministic on `first_seen` ties (frozen-clock tests insert
+several leads in the same instant) — change its ORDER BY to:
+```python
+            "SELECT * FROM leads WHERE status=? ORDER BY first_seen, rowid LIMIT 1",
+```
+
 Add methods (after the pause-flag section):
 ```python
     # ---- generic service state ----
@@ -884,6 +890,7 @@ class MetaLeadSource:
                     self._archive(lead)
                 elif first_sight:
                     stats["duplicate"] += 1
+                    self._archive(lead)   # new leadgen event, known email — keep the audit trail (spec §4.2.7)
             elif first_sight:
                 stats[kind] += 1
                 if kind == "test":
