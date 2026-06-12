@@ -1,5 +1,6 @@
 # tests/test_service.py
 import random
+import pytest
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from leadsubmitter.service import Service
@@ -228,6 +229,101 @@ def test_run_forever_runs_fetcher_loop_when_provided(tmp_path):
     stop.set()
     t.join(15)
     assert len(ticks) >= 2
+
+
+class RaisingSubmitter(FakeSubmitter):
+    """submit() raises (e.g. browser launch failure) while self.fail is True."""
+    def __init__(self):
+        super().__init__(); self.fail = True; self.calls = 0
+    def submit(self, lead):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("browser broke")
+        return super().submit(lead)
+
+
+class RaisingCanary(FakeCanary):
+    """poll_once() raises (e.g. IMAP outage) while self.fail is True."""
+    def __init__(self):
+        super().__init__(); self.fail = True
+    def poll_once(self):
+        if self.fail:
+            raise RuntimeError("imap down")
+        return super().poll_once()
+
+
+def test_raising_submit_still_paces_and_blocks_next_lead(tmp_path):
+    sub = RaisingSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(),
+                   leads=[LeadRecord("A", "a@x.com", True), LeadRecord("B", "b@x.com", True)])
+    with pytest.raises(RuntimeError):
+        svc.tick()                                   # submit raises -> re-raised to the loop
+    assert L.get_status("a@x.com") == LeadStatus.ATTEMPTING   # at-most-once: left ATTEMPTING
+    assert L.get_state("next_allowed_submit_at") is not None  # pacing stamp WAS written
+    svc.tick()                                       # same instant: stamp blocks the NEXT lead
+    assert sub.calls == 1                            # no second attempt -> no queue bleed
+    assert L.get_status("b@x.com") == LeadStatus.PENDING
+
+
+def test_three_consecutive_submit_raises_pause_service(tmp_path):
+    now = {"t": T}
+    sub = RaisingSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(), clock=lambda: now["t"],
+                   leads=[LeadRecord(n, f"{n.lower()}@x.com", True)
+                          for n in ("A", "B", "C", "D")])
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            svc.tick()
+        now["t"] = now["t"] + timedelta(seconds=121)  # past max gap
+    assert L.is_paused() is True
+    assert any("PAUSED" in a for a in svc.notifier.alerts)
+    svc.tick()                                       # 4th tick: paused -> submits nothing
+    assert sub.calls == 3
+    assert L.get_status("d@x.com") == LeadStatus.PENDING
+
+
+def test_submit_raise_counter_resets_on_success(tmp_path):
+    now = {"t": T}
+    sub = RaisingSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(), clock=lambda: now["t"],
+                   leads=[LeadRecord(n, f"{n.lower()}@x.com", True)
+                          for n in ("A", "B", "C", "D")])
+    with pytest.raises(RuntimeError):
+        svc.tick()                                   # raise #1
+    now["t"] = now["t"] + timedelta(seconds=121)
+    sub.fail = False
+    svc.tick()                                       # success -> counter reset
+    assert sub.submitted == ["b@x.com"]
+    now["t"] = now["t"] + timedelta(seconds=121)
+    sub.fail = True
+    with pytest.raises(RuntimeError):
+        svc.tick()                                   # raise #1 of a NEW streak
+    now["t"] = now["t"] + timedelta(seconds=121)
+    with pytest.raises(RuntimeError):
+        svc.tick()                                   # raise #2 -> still below threshold
+    assert L.is_paused() is False
+
+
+def test_canary_poll_error_alerts_once_per_streak_and_keeps_ticking(tmp_path):
+    now = {"t": T}
+    sub = FakeSubmitter()
+    can = RaisingCanary()
+    svc, L = build(tmp_path, sub, can, clock=lambda: now["t"],
+                   leads=[LeadRecord("A", "a@x.com", True)])
+    svc.tick()                                       # first failing poll -> ONE alert
+    assert sub.submitted == ["a@x.com"]              # tick survived: lead still submitted
+    poll_alerts = [a for a in svc.notifier.alerts if "canary poll" in a.lower()]
+    assert len(poll_alerts) == 1
+    now["t"] = T + timedelta(seconds=61)
+    svc.tick()                                       # second failing poll -> NO second alert
+    assert len([a for a in svc.notifier.alerts if "canary poll" in a.lower()]) == 1
+    can.fail = False
+    now["t"] = T + timedelta(seconds=122)
+    svc.tick()                                       # recovery -> streak flag resets
+    can.fail = True
+    now["t"] = T + timedelta(seconds=183)
+    svc.tick()                                       # new failure streak -> alerts AGAIN
+    assert len([a for a in svc.notifier.alerts if "canary poll" in a.lower()]) == 2
 
 
 def test_loop_thread_survives_exceptions_and_alerts_once_per_streak(tmp_path):

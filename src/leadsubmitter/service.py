@@ -8,6 +8,7 @@ from .scheduler import can_submit_now, next_gap_seconds
 
 SUBMIT_TICK_SECONDS = 5       # submitter thread cadence: cheap read-only gates
 CANARY_POLL_SECONDS = 60      # IMAP poll throttle inside the tick loop
+SUBMIT_RAISE_PAUSE_THRESHOLD = 3   # consecutive submit() raises before auto-pause
 
 
 class _LoopThread:
@@ -80,6 +81,8 @@ class Service:
         self._last_summary_day = None
         self._last_canary_poll = None
         self._cap_alert_day = None
+        self._consecutive_submit_raises = 0
+        self._canary_poll_erroring = False
 
     def startup_recovery(self):
         recovered = self.ledger.recover_attempting()
@@ -118,25 +121,42 @@ class Service:
 
     def _submit_one(self, row, now):
         self.ledger.mark_attempting(row.email_norm)     # committed BEFORE submit (at-most-once)
-        result = self.submitter.submit(
-            LeadRecord(row.first_name, row.email, True, row.source_id))
-        if result.outcome == Outcome.FORM_ACCEPTED:
-            self.ledger.mark_submitted(row.email_norm, result.outcome)
-        else:
-            self.ledger.mark_failed(row.email_norm, result.outcome, result.detail)
-            if result.outcome == Outcome.V2_CHALLENGE:
-                # A visible v2 challenge means the score dropped — fail safe (spec §6/§8).
-                self.ledger.set_paused(True, "v2 challenge appeared")
+        try:
+            result = self.submitter.submit(
+                LeadRecord(row.first_name, row.email, True, row.source_id))
+            if result.outcome == Outcome.FORM_ACCEPTED:
+                self.ledger.mark_submitted(row.email_norm, result.outcome)
+            else:
+                self.ledger.mark_failed(row.email_norm, result.outcome, result.detail)
+                if result.outcome == Outcome.V2_CHALLENGE:
+                    # A visible v2 challenge means the score dropped — fail safe (spec §6/§8).
+                    self.ledger.set_paused(True, "v2 challenge appeared")
+                    self.notifier.alert(
+                        "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
+                        "Investigate before resuming.")
+        except Exception:
+            # A raising submit (e.g. broken browser) must still pace, or the next tick
+            # drains the NEXT pending lead into ATTEMPTING (queue bleed). Pause after a
+            # short streak — at-most-once means each raise burns a lead into needs_review.
+            self._consecutive_submit_raises += 1
+            n = self._consecutive_submit_raises
+            if n >= SUBMIT_RAISE_PAUSE_THRESHOLD:
+                self.ledger.set_paused(True, f"submitter raised {n}x consecutively")
                 self.notifier.alert(
-                    "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
-                    "Investigate before resuming.")
-        # Pace the NEXT submission regardless of outcome — every attempt drove the browser.
-        gap = next_gap_seconds(self.rng, self.config.pacing.min_gap_seconds,
-                               self.config.pacing.max_gap_seconds)
-        self.ledger.set_state("next_allowed_submit_at",
-                              (now + timedelta(seconds=gap)).isoformat())
+                    f"PAUSED: submitter raised {n}x consecutively — investigate "
+                    f"(browser/profile?) then run --resume.")
+            raise                                       # _LoopThread still alerts once/streak
+        else:
+            self._consecutive_submit_raises = 0
+        finally:
+            # Pace the NEXT submission regardless of outcome — every attempt drove the browser.
+            gap = next_gap_seconds(self.rng, self.config.pacing.min_gap_seconds,
+                                   self.config.pacing.max_gap_seconds)
+            self.ledger.set_state("next_allowed_submit_at",
+                                  (now + timedelta(seconds=gap)).isoformat())
         # Canary cadence uses an in-memory counter (resets on restart — an accepted
         # simplification; at worst it advances/delays one probe after a rare restart).
+        # Only reached on non-raising attempts: a raise never advances the cadence.
         self._submits_since_canary += 1
         if self._submits_since_canary >= self.config.canary.every_n_leads:
             self._submits_since_canary = 0
@@ -151,8 +171,18 @@ class Service:
                 and (now - self._last_canary_poll).total_seconds() < CANARY_POLL_SECONDS):
             return
         self._last_canary_poll = now
-        self.canary.poll_once()
-        self.evaluate_canary_timeouts(self.config.canary.confirm_timeout_seconds)
+        try:
+            self.canary.poll_once()
+            self.evaluate_canary_timeouts(self.config.canary.confirm_timeout_seconds)
+            self._canary_poll_erroring = False
+        except Exception as e:
+            # Never let an IMAP outage kill the tick (the submit path is independent),
+            # and alert once per error streak — the 60 s poll cadence would otherwise
+            # page every minute via _LoopThread's streak reset on each successful tick.
+            if not self._canary_poll_erroring:
+                self._canary_poll_erroring = True
+                self.notifier.alert(
+                    f"canary poll error — alerting once until recovery: {e!r}")
 
     def _maybe_alert_cap(self, now_local):
         day = now_local.date().isoformat()
