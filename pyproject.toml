@@ -2,7 +2,7 @@
 name = "leadsubmitter"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["patchright>=1.40"]
+dependencies = ["patchright>=1.40", "openpyxl>=3.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
