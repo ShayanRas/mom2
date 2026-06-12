@@ -217,3 +217,43 @@ class MetaLeadSource:
         self.archive_dir.mkdir(parents=True, exist_ok=True)
         with open(self.archive_dir / f"{day}.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(lead_json, ensure_ascii=False) + "\n")
+
+
+class FetcherLoop:
+    """Wraps MetaLeadSource.poll_once with strike counting and alert-once semantics
+    (spec §4.3). Runs on the fetcher thread; must never let an exception escape."""
+
+    def __init__(self, source, ledger, notifier, failure_alert_threshold=5, poll_seconds=60):
+        self.source = source
+        self.ledger = ledger
+        self.notifier = notifier
+        self.threshold = failure_alert_threshold
+        self.poll_seconds = poll_seconds
+        self.strikes = 0
+        self.alerted = False
+
+    def tick(self):
+        try:
+            self.source.poll_once()
+        except Exception as e:
+            self.strikes += 1
+            try:
+                self.ledger.record_event("meta_fetch_error", repr(e)[:500])
+            except Exception:
+                pass                                # event logging must not kill the loop
+            token_dead = isinstance(e, GraphError) and e.is_token_error
+            if not self.alerted and (token_dead or self.strikes >= self.threshold):
+                self.alerted = True
+                if token_dead:
+                    self.notifier.alert(
+                        "Meta token expired/revoked (Graph error 190) — regenerate the "
+                        "System User token and update META_ACCESS_TOKEN in .env.")
+                else:
+                    self.notifier.alert(
+                        f"Meta fetch failing for {self.strikes} consecutive cycles "
+                        f"(~{self.strikes * self.poll_seconds // 60} min dark): {e!r}")
+            return
+        if self.alerted:
+            self.notifier.alert("Meta fetch recovered — lead polling is healthy again.")
+        self.strikes = 0
+        self.alerted = False

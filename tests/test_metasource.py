@@ -233,3 +233,54 @@ def test_boundary_repoll_has_no_side_effects(tmp_path):
     assert stats2 == {"forms": 1, "new": 0, "duplicate": 0, "test": 0, "bad": 0}
     assert archive.stat().st_size == size1       # no duplicate archive lines
     assert ledger.db.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == events1
+
+
+from leadsubmitter.metasource import FetcherLoop, GraphError
+
+
+class FlakySource:
+    def __init__(self, errors): self.errors = list(errors); self.polls = 0
+    def poll_once(self):
+        self.polls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return {}
+
+
+class Recorder:
+    def __init__(self): self.alerts = []
+    def alert(self, m): self.alerts.append(m)
+
+
+def make_loop(tmp_path, errors, threshold=3):
+    ledger = Ledger(tmp_path / "l.db")
+    n = Recorder()
+    fl = FetcherLoop(FlakySource(errors), ledger, n, failure_alert_threshold=threshold,
+                     poll_seconds=60)
+    return fl, n, ledger
+
+
+def test_alert_fires_once_at_threshold_then_recovery(tmp_path):
+    fl, n, ledger = make_loop(tmp_path, [GraphError("x", http_status=500)] * 4, threshold=3)
+    for _ in range(4):
+        fl.tick()
+    assert len(n.alerts) == 1 and "consecutive" in n.alerts[0]   # only one alert
+    fl.tick()                                                     # success
+    assert len(n.alerts) == 2 and "recovered" in n.alerts[1].lower()
+    fl.tick()                                                     # still healthy -> quiet
+    assert len(n.alerts) == 2
+
+
+def test_token_error_alerts_immediately(tmp_path):
+    fl, n, _ = make_loop(tmp_path, [GraphError("dead", code=190)], threshold=5)
+    fl.tick()
+    assert len(n.alerts) == 1 and "token" in n.alerts[0].lower()
+
+
+def test_unexpected_exception_counts_and_never_propagates(tmp_path):
+    fl, n, ledger = make_loop(tmp_path, [ValueError("weird payload")] * 3, threshold=3)
+    for _ in range(3):
+        fl.tick()                                # must not raise
+    assert len(n.alerts) == 1
+    events = ledger.db.execute("SELECT kind FROM events").fetchall()
+    assert all(e["kind"] == "meta_fetch_error" for e in events) and len(events) == 3
