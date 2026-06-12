@@ -139,3 +139,97 @@ def test_network_error_is_retryable():
     op = FakeOpener([urllib.error.URLError("conn refused"), {"data": []}])
     c = GraphClient("TOK", opener=op, sleep=lambda s: None)
     assert c.get("x") == {"data": []}
+
+
+from datetime import datetime, timezone
+from pathlib import Path
+from leadsubmitter.metasource import MetaLeadSource
+from leadsubmitter.ledger import Ledger
+from leadsubmitter.models import LeadStatus
+
+T = datetime(2026, 6, 12, 15, 0, tzinfo=timezone.utc)
+
+
+class FakeGraph:
+    """paginate() served from a dict: key -> list of items."""
+    def __init__(self, pages): self.pages = pages; self.requests = []
+    def paginate(self, path, params=None):
+        self.requests.append((path, params or {}))
+        return iter(self.pages.get(path, []))
+
+
+def build_source(tmp_path, pages):
+    ledger = Ledger(tmp_path / "l.db", clock=lambda: T)
+    src = MetaLeadSource(FakeGraph(pages), page_id="PAGE", ledger=ledger,
+                         archive_dir=tmp_path / "raw", clock=lambda: T,
+                         tz="America/Toronto")
+    return src, ledger
+
+
+def test_poll_discovers_forms_and_enqueues_new_leads(tmp_path):
+    pages = {
+        "PAGE/leadgen_forms": [{"id": "F1", "name": "form", "status": "ACTIVE"}],
+        "F1/leads": [lead_json(email="new@x.com", lead_id="L9")],
+    }
+    src, ledger = build_source(tmp_path, pages)
+    stats = src.poll_once()
+    assert stats == {"forms": 1, "new": 1, "duplicate": 0, "test": 0, "bad": 0}
+    assert ledger.get_status("new@x.com") == LeadStatus.PENDING
+    # raw archive written under local-date filename (15:00 UTC -> 11:00 Toronto, same date)
+    archived = (tmp_path / "raw" / "2026-06-12.jsonl").read_text().strip().splitlines()
+    assert _json.loads(archived[0])["id"] == "L9"
+
+
+def test_poll_advances_cursor_and_filters_with_overlap(tmp_path):
+    pages = {
+        "PAGE/leadgen_forms": [{"id": "F1"}],
+        "F1/leads": [lead_json()],          # created 2026-06-12T10:00:00+0000
+    }
+    src, ledger = build_source(tmp_path, pages)
+    src.poll_once()
+    assert ledger.get_cursor("F1") == 1781258400
+    src.poll_once()                          # second cycle sends filtering with cursor-1
+    leads_reqs = [r for r in src.client.requests if r[0] == "F1/leads"]
+    assert "filtering" not in leads_reqs[0][1]                  # first run: full fetch
+    filt = _json.loads(leads_reqs[1][1]["filtering"])
+    assert filt == [{"field": "time_created", "operator": "GREATER_THAN",
+                     "value": 1781258400 - 1}]
+
+
+def test_poll_dedupes_test_and_bad_rows(tmp_path):
+    pages = {
+        "PAGE/leadgen_forms": [{"id": "F1"}],
+        "F1/leads": [
+            lead_json(email="a@x.com", lead_id="1"),
+            lead_json(email="a@x.com", lead_id="1-again"),       # same email -> duplicate
+            lead_json(email="test@meta.com", lead_id="2"),       # test lead
+            {"id": "3", "field_data": []},                       # bad: no email
+        ],
+    }
+    src, ledger = build_source(tmp_path, pages)
+    stats = src.poll_once()
+    assert stats == {"forms": 1, "new": 1, "duplicate": 1, "test": 1, "bad": 1}
+
+
+def test_cursor_not_advanced_when_no_leads(tmp_path):
+    pages = {"PAGE/leadgen_forms": [{"id": "F1"}], "F1/leads": []}
+    src, ledger = build_source(tmp_path, pages)
+    src.poll_once()
+    assert ledger.get_cursor("F1") is None
+
+
+def test_boundary_repoll_has_no_side_effects(tmp_path):
+    # The 1s overlap re-serves the newest lead every cycle until a newer one arrives;
+    # archive/events/stats must not grow on the re-fetch.
+    pages = {"PAGE/leadgen_forms": [{"id": "F1"}],
+             "F1/leads": [lead_json(email="a@x.com", lead_id="L1"),
+                          lead_json(email="test@meta.com", lead_id="L2")]}
+    src, ledger = build_source(tmp_path, pages)
+    src.poll_once()
+    archive = tmp_path / "raw" / "2026-06-12.jsonl"
+    size1 = archive.stat().st_size
+    events1 = ledger.db.execute("SELECT COUNT(*) c FROM events").fetchone()["c"]
+    stats2 = src.poll_once()                     # same page re-served by FakeGraph
+    assert stats2 == {"forms": 1, "new": 0, "duplicate": 0, "test": 0, "bad": 0}
+    assert archive.stat().st_size == size1       # no duplicate archive lines
+    assert ledger.db.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == events1

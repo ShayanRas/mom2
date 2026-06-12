@@ -8,9 +8,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from pathlib import Path
 from typing import Iterator, Optional, Tuple
+from zoneinfo import ZoneInfo
 
-from .models import LeadRecord
+from .models import LeadRecord, LeadStatus
 
 TEST_EMAIL = "test@meta.com"
 TEST_MARKER = "dummy data"           # Meta's testing tool stamps "<test lead: dummy data for X>"
@@ -153,3 +155,65 @@ class GraphClient:
             if not nxt:
                 return
             page = self.get(nxt)
+
+
+class MetaLeadSource:
+    """One poll cycle over all leadgen forms of a Page (spec §4.2)."""
+
+    def __init__(self, client, page_id, ledger, archive_dir, clock, tz):
+        self.client = client
+        self.page_id = page_id
+        self.ledger = ledger
+        self.archive_dir = Path(archive_dir)
+        self.clock = clock
+        self.tz = ZoneInfo(tz)
+
+    def poll_once(self) -> dict:
+        stats = {"forms": 0, "new": 0, "duplicate": 0, "test": 0, "bad": 0}
+        for form in self.client.paginate(f"{self.page_id}/leadgen_forms",
+                                         {"fields": "id,name,status"}):
+            stats["forms"] += 1
+            self._poll_form(form["id"], stats)
+        return stats
+
+    def _poll_form(self, form_id: str, stats: dict):
+        cursor = self.ledger.get_cursor(form_id)
+        params = {"fields": "id,created_time,field_data"}
+        if cursor is not None:
+            # 1 s overlap: GREATER_THAN on the exact max could skip a same-second lead
+            # that arrived after our fetch; the ledger dedupe absorbs the re-fetch.
+            params["filtering"] = json.dumps(
+                [{"field": "time_created", "operator": "GREATER_THAN", "value": cursor - 1}])
+        max_epoch = cursor or 0
+        for lead in self.client.paginate(f"{form_id}/leads", params):
+            epoch = _parse_created(lead.get("created_time"))
+            max_epoch = max(max_epoch, epoch)
+            # The 1 s overlap window re-fetches boundary-second leads every cycle until a
+            # newer lead arrives. Side effects (archive, events, stats) must fire only on
+            # FIRST sight, or an idle form spams ~1,440 duplicate lines/events per day.
+            first_sight = cursor is None or epoch > cursor
+            kind, rec = classify_lead(lead)
+            if kind == "ok":
+                status = self.ledger.add_lead(rec)          # idempotent: safe on re-fetch
+                if status == LeadStatus.PENDING:
+                    stats["new"] += 1
+                    self._archive(lead)
+                elif first_sight:
+                    stats["duplicate"] += 1
+                    self._archive(lead)   # new leadgen event, known email — keep the audit trail (spec §4.2.7)
+            elif first_sight:
+                stats[kind] += 1
+                if kind == "test":
+                    self.ledger.record_event("meta_test_skipped", str(lead.get("id") or ""))
+                else:
+                    self.ledger.record_event("meta_bad_lead", json.dumps(lead)[:500])
+                self._archive(lead)
+        # cursor advances only AFTER the page's leads are added + archived (spec §4.2.8)
+        if max_epoch and max_epoch != (cursor or 0):
+            self.ledger.set_cursor(form_id, max_epoch)
+
+    def _archive(self, lead_json: dict):
+        day = self.clock().astimezone(self.tz).date().isoformat()
+        self.archive_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.archive_dir / f"{day}.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(lead_json, ensure_ascii=False) + "\n")
