@@ -25,7 +25,25 @@ def _build(cfg):
                             cfg.canary.imap_password, folders=cfg.canary.folders)
     canary = Canary(cfg.canary.domain, cfg.canary.sender_match, submitter, inbox, ledger, rng)
     service = Service(cfg, ledger, leadsource, submitter, canary, notifier, clock, rng)
-    return service, submitter, canary, cfg
+    fetcher_loop = _build_fetcher(cfg, notifier, clock)
+    return service, submitter, canary, cfg, fetcher_loop
+
+
+def _build_fetcher(cfg, notifier, clock):
+    """The fetcher thread gets its OWN Ledger connection (sqlite + threads)."""
+    if cfg.meta is None:
+        return None
+    if not cfg.meta.access_token:
+        print("[warn] [meta] configured but META_ACCESS_TOKEN missing — Meta fetching DISABLED.")
+        return None
+    from .metasource import GraphClient, MetaLeadSource, FetcherLoop
+    fetch_ledger = Ledger(cfg.paths.db_path, clock=clock, tz=cfg.timezone)
+    client = GraphClient(cfg.meta.access_token, cfg.meta.api_version)
+    source = MetaLeadSource(client, cfg.meta.page_id, fetch_ledger,
+                            cfg.paths.meta_raw_dir, clock, cfg.timezone)
+    return FetcherLoop(source, fetch_ledger, notifier,
+                       failure_alert_threshold=cfg.meta.failure_alert_threshold,
+                       poll_seconds=cfg.meta.poll_seconds)
 
 
 def run_probe(cfg, canary, poll_every=30) -> int:
@@ -43,8 +61,37 @@ def run_probe(cfg, canary, poll_every=30) -> int:
     return 1
 
 
+def run_reconcile(args) -> int:
+    from .reconcile import parse_sheet, reconcile
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    if not args:
+        print("usage: python -m leadsubmitter reconcile <file.xlsx|file.csv> "
+              "[config.toml] [--dry-run]")
+        return 2
+    sheet = Path(args[0])
+    # Guard up front: parse_sheet is a generator, so a missing file / bad extension
+    # would otherwise surface as a raw traceback when reconcile() first iterates it.
+    if not sheet.exists():
+        print(f"[reconcile] sheet not found: {sheet}")
+        return 2
+    if sheet.suffix.lower() not in (".csv", ".xlsx"):
+        print(f"[reconcile] unsupported sheet type: {sheet.name} (use .csv or .xlsx)")
+        return 2
+    config_path = args[1] if len(args) > 1 else "config.toml"
+    load_env_file()
+    cfg = load_config(Path(config_path))
+    ledger = Ledger(cfg.paths.db_path, tz=cfg.timezone)
+    report = reconcile(ledger, parse_sheet(sheet), dry_run=dry)
+    label = " (dry-run)" if dry else ""
+    print(f"[reconcile]{label} " + " ".join(f"{k}={v}" for k, v in report.items()))
+    return 0
+
+
 def main(argv=None):
     argv = list(argv if argv is not None else sys.argv[1:])
+    if argv and argv[0] == "reconcile":
+        return run_reconcile(argv[1:])
     probe_mode = "--probe" in argv
     resume_mode = "--resume" in argv
     argv = [a for a in argv if a not in ("--probe", "--resume")]
@@ -52,7 +99,7 @@ def main(argv=None):
     load_env_file()                      # load .env secrets BEFORE reading config
     cfg = load_config(Path(config_path))
 
-    service, submitter, canary, cfg = _build(cfg)
+    service, submitter, canary, cfg, fetcher_loop = _build(cfg)
     try:
         if resume_mode:
             service.ledger.set_paused(False, "manual resume")
@@ -60,9 +107,15 @@ def main(argv=None):
             return 0
         if probe_mode:
             return run_probe(cfg, canary)
-        service.run_forever()
+        service.run_forever(fetcher_loop=fetcher_loop)
     finally:
-        submitter.close()
+        try:
+            # No-op after the submitter thread's finalizer ran. If the 120 s join timed
+            # out mid-submit, this cross-thread close would raise (Playwright sync API
+            # is thread-bound) — swallow it; the process is exiting anyway.
+            submitter.close()
+        except Exception:
+            pass
     return 0
 
 

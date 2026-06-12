@@ -10,12 +10,17 @@ db_path = "data/ledger.sqlite3"
 profile_dir = "data/chrome-profile" # persistent warmed Chrome profile
 
 [pacing]
-active_start_hour = 9               # only submit 09:00–21:00 local
-active_end_hour = 21
+# gaps apply BETWEEN consecutive submissions (burst pacing); idle leads submit immediately, 24/7
 daily_cap = 30
 min_gap_seconds = 120              # human gap between leads
-max_gap_seconds = 900
+max_gap_seconds = 300
 browser_restart_every = 10         # restart Chrome every N submits
+
+[meta]
+page_id = "YOUR_FACEBOOK_PAGE_ID"
+api_version = "v23.0"
+poll_seconds = 60
+failure_alert_threshold = 5
 
 [canary]
 domain = "canary.yourdomain.com"   # catch-all -> one inbox; PLAIN local-parts only

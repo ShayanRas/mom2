@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS events (
   ts TEXT NOT NULL, email_norm TEXT, kind TEXT NOT NULL, detail TEXT
 );
 CREATE TABLE IF NOT EXISTS service_state ( key TEXT PRIMARY KEY, value TEXT );
+CREATE TABLE IF NOT EXISTS meta_cursors (
+  form_id TEXT PRIMARY KEY,
+  last_created_epoch INTEGER NOT NULL
+);
 """
 
 
@@ -48,7 +52,13 @@ class Ledger:
     def __init__(self, db_path, clock: Callable[[], datetime] = None,
                  tz: str = "America/Toronto"):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(db_path))
+        # check_same_thread=False: the submitter thread uses the Ledger built on the main
+        # thread (sequential handoff — never used by two threads at once); the fetcher
+        # thread gets its OWN Ledger instance. WAL + busy_timeout make the two
+        # connections safe concurrent readers/writers.
+        self.db = sqlite3.connect(str(db_path), timeout=30, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self.db.commit()
@@ -65,22 +75,18 @@ class Ledger:
 
     # ---- leads ----
     def add_lead(self, lead: LeadRecord) -> LeadStatus:
-        existing = self.db.execute(
-            "SELECT status FROM leads WHERE email_norm=?", (lead.email_norm,)).fetchone()
-        if existing:
-            return LeadStatus.DUPLICATE
         status = LeadStatus.PENDING if lead.consent else LeadStatus.SKIPPED_NO_CONSENT
-        self.db.execute(
+        cur = self.db.execute(
             "INSERT INTO leads(email_norm, first_name, email, source_id, status, first_seen)"
-            " VALUES (?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?) ON CONFLICT(email_norm) DO NOTHING",
             (lead.email_norm, lead.first_name, lead.email, lead.source_id,
              status.value, self._now_iso()))
         self.db.commit()
-        return status
+        return status if cur.rowcount == 1 else LeadStatus.DUPLICATE
 
     def next_pending(self) -> Optional[LeadRow]:
         r = self.db.execute(
-            "SELECT * FROM leads WHERE status=? ORDER BY first_seen LIMIT 1",
+            "SELECT * FROM leads WHERE status=? ORDER BY first_seen, rowid LIMIT 1",
             (LeadStatus.PENDING.value,)).fetchone()
         if not r:
             return None
@@ -158,6 +164,29 @@ class Ledger:
     def is_paused(self) -> bool:
         r = self.db.execute("SELECT value FROM service_state WHERE key='paused'").fetchone()
         return bool(r and r["value"] == "1")
+
+    # ---- generic service state ----
+    def get_state(self, key: str) -> Optional[str]:
+        r = self.db.execute("SELECT value FROM service_state WHERE key=?", (key,)).fetchone()
+        return r["value"] if r else None
+
+    def set_state(self, key: str, value: str):
+        self.db.execute("INSERT INTO service_state(key, value) VALUES (?,?)"
+                        " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.db.commit()
+
+    # ---- meta fetch cursors ----
+    def get_cursor(self, form_id: str) -> Optional[int]:
+        r = self.db.execute("SELECT last_created_epoch FROM meta_cursors WHERE form_id=?",
+                            (form_id,)).fetchone()
+        return r["last_created_epoch"] if r else None
+
+    def set_cursor(self, form_id: str, epoch: int):
+        self.db.execute(
+            "INSERT INTO meta_cursors(form_id, last_created_epoch) VALUES (?,?)"
+            " ON CONFLICT(form_id) DO UPDATE SET last_created_epoch=excluded.last_created_epoch",
+            (form_id, epoch))
+        self.db.commit()
 
     # ---- canary ----
     def add_canary_run(self, probe_email: str) -> int:
