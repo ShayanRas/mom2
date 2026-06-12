@@ -3,8 +3,12 @@
 poll cycle with per-form cursors, and the strike/alert fetcher loop.
 Spec: docs/superpowers/specs/2026-06-12-meta-lead-source-design.md §4."""
 import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Tuple
 
 from .models import LeadRecord
 
@@ -66,3 +70,86 @@ def _parse_created(s) -> int:
         except (ValueError, TypeError):
             continue
     return 0
+
+
+GRAPH_BASE = "https://graph.facebook.com"
+RETRYABLE_GRAPH_CODES = {4, 17, 32, 613}      # Graph API throttling/transient codes
+BACKOFF_SECONDS = (2, 4, 8)
+
+
+class GraphError(Exception):
+    def __init__(self, message, code=None, http_status=None):
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+
+    @property
+    def is_token_error(self) -> bool:
+        return self.code == 190                # OAuthException: token expired/revoked
+
+    @property
+    def is_retryable(self) -> bool:
+        if self.is_token_error:
+            return False
+        return self.code in RETRYABLE_GRAPH_CODES or (self.http_status or 0) >= 500
+
+
+class GraphClient:
+    """Thin Graph API GET wrapper. `opener` (urllib.request.urlopen-shaped) and
+    `sleep` are injectable for tests."""
+
+    def __init__(self, token, api_version="v23.0", opener=None, sleep=time.sleep):
+        self.token = token
+        self.api_version = api_version
+        # The default opener has a HARD timeout: a stalled TCP connection must raise
+        # (and count a strike -> threshold alert) rather than hang the fetcher thread
+        # forever with zero notification.
+        self.opener = opener or (lambda url: urllib.request.urlopen(url, timeout=30))
+        self.sleep = sleep
+
+    def get(self, path_or_url: str, params: dict = None) -> dict:
+        if path_or_url.startswith("http"):
+            url = path_or_url                  # pagination 'next' link: token already embedded
+        else:
+            q = dict(params or {})
+            q["access_token"] = self.token
+            url = (f"{GRAPH_BASE}/{self.api_version}/{path_or_url.lstrip('/')}"
+                   f"?{urllib.parse.urlencode(q)}")
+        last_err = None
+        for delay in (0,) + BACKOFF_SECONDS:
+            if delay:
+                self.sleep(delay)
+            try:
+                return self._get_once(url)
+            except GraphError as e:
+                last_err = e
+                if not e.is_retryable:
+                    raise
+        raise last_err
+
+    def _get_once(self, url: str) -> dict:
+        try:
+            with self.opener(url) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise self._graph_error(e) from e
+        except urllib.error.URLError as e:
+            raise GraphError(str(e), http_status=599) from e   # network: treat as retryable 5xx
+
+    @staticmethod
+    def _graph_error(e) -> "GraphError":
+        try:
+            err = json.loads(e.read().decode("utf-8")).get("error", {})
+            return GraphError(err.get("message", str(e)), code=err.get("code"),
+                              http_status=e.code)
+        except Exception:
+            return GraphError(str(e), http_status=e.code)
+
+    def paginate(self, path: str, params: dict = None) -> "Iterator[dict]":
+        page = self.get(path, params)
+        while True:
+            yield from page.get("data", [])
+            nxt = page.get("paging", {}).get("next")
+            if not nxt:
+                return
+            page = self.get(nxt)
