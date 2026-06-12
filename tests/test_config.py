@@ -15,11 +15,9 @@ db_path = "data/ledger.sqlite3"
 profile_dir = "data/chrome-profile"
 
 [pacing]
-active_start_hour = 9
-active_end_hour = 21
 daily_cap = 30
 min_gap_seconds = 120
-max_gap_seconds = 900
+max_gap_seconds = 300
 browser_restart_every = 10
 
 [canary]
@@ -75,3 +73,33 @@ def test_load_env_file_does_not_override_real_env(tmp_path, monkeypatch):
     env.write_text("LS_TEST_SECRET2=fromfile\n")
     load_env_file(env)
     assert os.environ["LS_TEST_SECRET2"] == "real"
+
+META_TOML = TOML + """
+[meta]
+page_id = "123456789"
+poll_seconds = 30
+"""
+
+def test_meta_section_parsed_with_defaults_and_env_token(tmp_path, monkeypatch):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(META_TOML)
+    monkeypatch.setenv("META_ACCESS_TOKEN", "tok-123")
+    cfg = load_config(cfg_file)
+    assert cfg.meta.page_id == "123456789"
+    assert cfg.meta.poll_seconds == 30
+    assert cfg.meta.api_version == "v23.0"            # default
+    assert cfg.meta.failure_alert_threshold == 5      # default
+    assert cfg.meta.access_token == "tok-123"
+
+def test_meta_section_absent_means_none(tmp_path):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(TOML)
+    cfg = load_config(cfg_file)
+    assert cfg.meta is None
+
+def test_pacing_has_no_active_hours(tmp_path):
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(TOML)
+    cfg = load_config(cfg_file)
+    assert not hasattr(cfg.pacing, "active_start_hour")
+    assert cfg.paths.meta_raw_dir == "data/meta_raw"  # default when key absent

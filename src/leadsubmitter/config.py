@@ -3,6 +3,7 @@ import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass
@@ -11,16 +12,24 @@ class Paths:
     processed_dir: str
     db_path: str
     profile_dir: str
+    meta_raw_dir: str = "data/meta_raw"
 
 
 @dataclass
 class Pacing:
-    active_start_hour: int
-    active_end_hour: int
     daily_cap: int
     min_gap_seconds: int
     max_gap_seconds: int
     browser_restart_every: int
+
+
+@dataclass
+class MetaCfg:
+    page_id: str
+    api_version: str = "v23.0"
+    poll_seconds: int = 60
+    failure_alert_threshold: int = 5
+    access_token: str = ""
 
 
 @dataclass
@@ -57,6 +66,7 @@ class Config:
     pacing: Pacing
     canary: CanaryCfg
     notifier: NotifierCfg
+    meta: Optional["MetaCfg"] = None
 
 
 def load_env_file(path=".env") -> None:
@@ -82,13 +92,24 @@ def load_config(path: Path) -> Config:
     pac = data["pacing"]
     can = data["canary"]
     notif = data.get("notifier", {"kind": "console"})
+    meta = None
+    if "meta" in data:
+        m = data["meta"]
+        meta = MetaCfg(
+            page_id=str(m["page_id"]),
+            api_version=m.get("api_version", "v23.0"),
+            poll_seconds=int(m.get("poll_seconds", 60)),
+            failure_alert_threshold=int(m.get("failure_alert_threshold", 5)),
+            access_token=os.environ.get("META_ACCESS_TOKEN", ""),
+        )
     return Config(
         target_url=data["target_url"],
         success_marker=data.get("success_marker", "/send?hash="),
         timezone=data.get("timezone", "America/Toronto"),
-        paths=Paths(p["leads_dir"], p["processed_dir"], p["db_path"], p["profile_dir"]),
-        pacing=Pacing(pac["active_start_hour"], pac["active_end_hour"], pac["daily_cap"],
-                      pac["min_gap_seconds"], pac["max_gap_seconds"], pac["browser_restart_every"]),
+        paths=Paths(p["leads_dir"], p["processed_dir"], p["db_path"], p["profile_dir"],
+                    meta_raw_dir=p.get("meta_raw_dir", "data/meta_raw")),
+        pacing=Pacing(pac["daily_cap"], pac["min_gap_seconds"], pac["max_gap_seconds"],
+                      pac["browser_restart_every"]),
         canary=CanaryCfg(
             domain=can["domain"], sender_match=can["sender_match"],
             confirm_timeout_seconds=can["confirm_timeout_seconds"],
@@ -108,4 +129,5 @@ def load_config(path: Path) -> Config:
             smtp_password=os.environ.get("LS_SMTP_PASSWORD", ""),
             email_to=notif.get("email_to", ""),
         ),
+        meta=meta,
     )
