@@ -65,3 +65,23 @@ def test_reconcile_without_file_prints_usage(capsys):
     rc = main(["reconcile"])
     assert rc == 2
     assert "usage" in capsys.readouterr().out.lower()
+
+
+def test_reconcile_missing_sheet_file_friendly_error(tmp_path, capsys):
+    cfg = write_config(tmp_path)
+    rc = main(["reconcile", str(tmp_path / "nope.csv"), str(cfg)])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "not found" in out.lower()
+    assert "Traceback" not in out
+
+
+def test_reconcile_unsupported_extension_friendly_error(tmp_path, capsys):
+    cfg = write_config(tmp_path)
+    sheet = tmp_path / "s.txt"
+    sheet.write_text("id,email,full_name\n")
+    rc = main(["reconcile", str(sheet), str(cfg)])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert ".csv or .xlsx" in out
+    assert "Traceback" not in out

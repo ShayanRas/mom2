@@ -70,6 +70,14 @@ def run_reconcile(args) -> int:
               "[config.toml] [--dry-run]")
         return 2
     sheet = Path(args[0])
+    # Guard up front: parse_sheet is a generator, so a missing file / bad extension
+    # would otherwise surface as a raw traceback when reconcile() first iterates it.
+    if not sheet.exists():
+        print(f"[reconcile] sheet not found: {sheet}")
+        return 2
+    if sheet.suffix.lower() not in (".csv", ".xlsx"):
+        print(f"[reconcile] unsupported sheet type: {sheet.name} (use .csv or .xlsx)")
+        return 2
     config_path = args[1] if len(args) > 1 else "config.toml"
     load_env_file()
     cfg = load_config(Path(config_path))
