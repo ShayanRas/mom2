@@ -83,6 +83,7 @@ class Service:
         self._cap_alert_day = None
         self._consecutive_submit_raises = 0
         self._canary_poll_erroring = False
+        self._ingest_erroring = False
 
     def startup_recovery(self):
         recovered = self.ledger.recover_attempting()
@@ -97,6 +98,19 @@ class Service:
         for lead in self.leadsource.fetch():
             self.ledger.add_lead(lead)
 
+    def _maybe_ingest(self):
+        """Isolate file-drop ingest from the submit path (like _maybe_poll_canary):
+        a persistently-raising drop file (malformed JSONL) must not stall Meta-queue
+        submissions every tick. Alert once per error streak, never propagate."""
+        try:
+            self.ingest()
+            self._ingest_erroring = False
+        except Exception as e:
+            if not self._ingest_erroring:
+                self._ingest_erroring = True
+                self.notifier.alert(
+                    f"file-drop ingest error — alerting once until recovery: {e!r}")
+
     def tick(self):
         """One submitter-side pass (runs every SUBMIT_TICK_SECONDS on the submitter
         thread). Submits IMMEDIATELY when a lead is pending and pacing allows —
@@ -104,7 +118,7 @@ class Service:
         now = self.clock().astimezone(timezone.utc)
         now_local = now.astimezone(ZoneInfo(self.config.timezone))
         self.maybe_send_daily_summary(now_local)
-        self.ingest()
+        self._maybe_ingest()
         self._maybe_poll_canary(now)
         row = self.ledger.next_pending()
         if row is None:
@@ -134,10 +148,19 @@ class Service:
                     self.notifier.alert(
                         "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
                         "Investigate before resuming.")
-        except Exception:
+        except Exception as e:
             # A raising submit (e.g. broken browser) must still pace, or the next tick
             # drains the NEXT pending lead into ATTEMPTING (queue bleed). Pause after a
             # short streak — at-most-once means each raise burns a lead into needs_review.
+            # Move the burned lead there NOW (same transition recover_attempting applies
+            # at startup — interrupted mid-submit, ambiguous, never auto-resubmitted);
+            # otherwise it sits stranded in ATTEMPTING, invisible to the daily summary,
+            # and --resume after the pause alert would never surface it. Using the
+            # ledger's private _set_status is deliberate: same package, mirrors
+            # recover_attempting, and ledger.py is frozen.
+            self.ledger._set_status(row.email_norm, LeadStatus.NEEDS_REVIEW)
+            self.ledger.record_event("raise_to_needs_review", repr(e)[:200],
+                                     row.email_norm)
             self._consecutive_submit_raises += 1
             n = self._consecutive_submit_raises
             if n >= SUBMIT_RAISE_PAUSE_THRESHOLD:

@@ -258,11 +258,61 @@ def test_raising_submit_still_paces_and_blocks_next_lead(tmp_path):
                    leads=[LeadRecord("A", "a@x.com", True), LeadRecord("B", "b@x.com", True)])
     with pytest.raises(RuntimeError):
         svc.tick()                                   # submit raises -> re-raised to the loop
-    assert L.get_status("a@x.com") == LeadStatus.ATTEMPTING   # at-most-once: left ATTEMPTING
+    # The burned lead must NOT stay stranded in ATTEMPTING (invisible to the daily
+    # summary): a raise mid-submit is ambiguous, so it lands in NEEDS_REVIEW.
+    assert L.get_status("a@x.com") == LeadStatus.NEEDS_REVIEW
     assert L.get_state("next_allowed_submit_at") is not None  # pacing stamp WAS written
     svc.tick()                                       # same instant: stamp blocks the NEXT lead
     assert sub.calls == 1                            # no second attempt -> no queue bleed
     assert L.get_status("b@x.com") == LeadStatus.PENDING
+
+
+def test_raising_submit_moves_lead_to_needs_review_with_event(tmp_path):
+    sub = RaisingSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(), leads=[LeadRecord("A", "a@x.com", True)])
+    with pytest.raises(RuntimeError):
+        svc.tick()
+    assert L.get_status("a@x.com") == LeadStatus.NEEDS_REVIEW
+    rows = L.db.execute(
+        "SELECT detail FROM events WHERE kind='raise_to_needs_review' "
+        "AND email_norm='a@x.com'").fetchall()
+    assert len(rows) == 1
+    assert "browser broke" in rows[0][0]
+
+
+class RaisingLeadSource:
+    """fetch() raises (e.g. malformed JSONL drop file) while self.fail is True."""
+    def __init__(self):
+        self.fail = True
+    def fetch(self):
+        if self.fail:
+            raise RuntimeError("malformed drop file")
+        return []
+
+
+def test_raising_ingest_alerts_once_and_does_not_block_submits(tmp_path):
+    now = {"t": T}
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(), clock=lambda: now["t"],
+                   leads=[LeadRecord("A", "a@x.com", True),
+                          LeadRecord("B", "b@x.com", True)])
+    src = RaisingLeadSource()
+    svc.leadsource = src
+    svc.tick()                                       # ingest raises -> isolated, ONE alert
+    assert sub.submitted == ["a@x.com"]              # the pre-queued lead still submits
+    ingest_alerts = lambda: [a for a in svc.notifier.alerts if "ingest" in a.lower()]
+    assert len(ingest_alerts()) == 1
+    now["t"] = T + timedelta(seconds=121)
+    svc.tick()                                       # still failing -> NO second alert
+    assert len(ingest_alerts()) == 1
+    assert sub.submitted == ["a@x.com", "b@x.com"]   # submissions keep flowing
+    src.fail = False
+    now["t"] = T + timedelta(seconds=242)
+    svc.tick()                                       # recovery -> streak flag resets
+    src.fail = True
+    now["t"] = T + timedelta(seconds=363)
+    svc.tick()                                       # NEW failure streak -> alerts again
+    assert len(ingest_alerts()) == 2
 
 
 def test_three_consecutive_submit_raises_pause_service(tmp_path):
