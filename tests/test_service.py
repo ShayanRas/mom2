@@ -185,3 +185,66 @@ def test_canary_poll_throttled_to_once_per_minute(tmp_path):
     now["t"] = T + timedelta(seconds=61)
     svc.tick()
     assert can.polled == 2
+
+
+import threading
+import time as _time
+
+
+def test_run_forever_smoke_submits_on_thread_and_closes_browser(tmp_path):
+    sub = FakeSubmitter()
+    closed = []
+    sub.close = lambda: closed.append(True)
+    svc, L = build(tmp_path, sub, FakeCanary(), leads=[LeadRecord("A", "a@x.com", True)])
+    stop = threading.Event()
+    t = threading.Thread(target=svc.run_forever,
+                         kwargs={"stop_event": stop, "sleep": lambda s: _time.sleep(0.01)})
+    t.start()
+    deadline = _time.time() + 10
+    while _time.time() < deadline and not sub.submitted:
+        _time.sleep(0.05)
+    stop.set()
+    t.join(15)
+    assert not t.is_alive()
+    assert sub.submitted == ["a@x.com"]
+    assert closed == [True]          # browser closed ON the submitter thread (finalizer)
+
+
+def test_run_forever_runs_fetcher_loop_when_provided(tmp_path):
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary())
+    ticks = []
+    class FakeFetcher:
+        poll_seconds = 0.01
+        def tick(self): ticks.append(1)
+    stop = threading.Event()
+    t = threading.Thread(target=svc.run_forever,
+                         kwargs={"fetcher_loop": FakeFetcher(), "stop_event": stop,
+                                 "sleep": lambda s: _time.sleep(0.01)})
+    t.start()
+    deadline = _time.time() + 10
+    while _time.time() < deadline and len(ticks) < 2:
+        _time.sleep(0.05)
+    stop.set()
+    t.join(15)
+    assert len(ticks) >= 2
+
+
+def test_loop_thread_survives_exceptions_and_alerts_once_per_streak(tmp_path):
+    from leadsubmitter.service import _LoopThread
+    rec = _Recorder()
+    calls = []
+    def flaky():
+        calls.append(1)
+        if len(calls) <= 2:                       # two consecutive errors -> ONE alert
+            raise RuntimeError("boom")
+    stop = threading.Event()
+    lt = _LoopThread("test", flaky, interval=0.01, stop=stop, notifier=rec)
+    lt.start()
+    deadline = _time.time() + 10
+    while _time.time() < deadline and len(calls) < 3:
+        _time.sleep(0.02)
+    stop.set()
+    lt.join(5)
+    assert len(calls) >= 3                            # kept ticking after the exceptions
+    assert len([a for a in rec.alerts if "boom" in a]) == 1   # one alert per error streak

@@ -1,4 +1,5 @@
 # src/leadsubmitter/service.py
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -7,6 +8,62 @@ from .scheduler import can_submit_now, next_gap_seconds
 
 SUBMIT_TICK_SECONDS = 5       # submitter thread cadence: cheap read-only gates
 CANARY_POLL_SECONDS = 60      # IMAP poll throttle inside the tick loop
+
+
+class _LoopThread:
+    """Daemon thread that calls fn() every `interval` seconds until `stop` is set.
+    Exceptions are alerted and swallowed — a loop must never die silently. The
+    optional finalizer runs ON this thread when the loop exits (the Playwright sync
+    API is thread-bound, so the submitter thread must close its own browser)."""
+
+    def __init__(self, name, fn, interval, stop, notifier, finalizer=None):
+        self.name = name
+        self.fn = fn
+        self.interval = interval
+        self.stop = stop
+        self.notifier = notifier
+        self.finalizer = finalizer
+        self.thread = None
+
+    def _run(self):
+        try:
+            while not self.stop.is_set():
+                try:
+                    self.fn()
+                    self._erroring = False
+                except Exception as e:
+                    # Alert ONCE per error streak (a 5 s loop must not page every 5 s —
+                    # e.g. a malformed file in data/leads raises identically every tick).
+                    if not self._erroring:
+                        self._erroring = True
+                        self.notifier.alert(
+                            f"{self.name} loop error (will keep running; alerting once "
+                            f"until recovery): {e!r}")
+                self.stop.wait(self.interval)
+        finally:
+            if self.finalizer:
+                try:
+                    self.finalizer()
+                except Exception:
+                    pass
+
+    def start(self):
+        self._erroring = False
+        self.thread = threading.Thread(target=self._run, name=self.name, daemon=True)
+        self.thread.start()
+
+    def ensure_alive(self):
+        if self.thread and not self.thread.is_alive() and not self.stop.is_set():
+            self.restarts = getattr(self, "restarts", 0) + 1
+            self.notifier.alert(f"{self.name} thread died — restarting it "
+                                f"(restart #{self.restarts}).")
+            self.stop.wait(min(30, 2 ** self.restarts))   # backoff, abortable on shutdown
+            if not self.stop.is_set():
+                self.start()
+
+    def join(self, timeout=None):
+        if self.thread:
+            self.thread.join(timeout)
 
 
 class Service:
@@ -146,14 +203,29 @@ class Service:
             "paused": self.ledger.is_paused(),
         })
 
-    def run_forever(self, sleep=time.sleep):
+    def run_forever(self, fetcher_loop=None, stop_event=None, sleep=time.sleep):
+        """Supervisor: starts the submitter loop (and the Meta fetcher loop when
+        configured), restarts a dead thread, and shuts both down on stop/Ctrl-C."""
         self.startup_recovery()
-        while True:
-            now_local = self.clock().astimezone(ZoneInfo(self.config.timezone))
-            self.maybe_send_daily_summary(now_local)
-            self.ingest()
-            self.canary.poll_once()
-            self.evaluate_canary_timeouts(self.config.canary.confirm_timeout_seconds)
-            self.tick()
-            sleep(next_gap_seconds(self.rng, self.config.pacing.min_gap_seconds,
-                                   self.config.pacing.max_gap_seconds))
+        stop = stop_event or threading.Event()
+        loops = [_LoopThread("submitter", self.tick, SUBMIT_TICK_SECONDS, stop,
+                             self.notifier, finalizer=self.submitter.close)]
+        if fetcher_loop is not None:
+            loops.append(_LoopThread("meta-fetcher", fetcher_loop.tick,
+                                     fetcher_loop.poll_seconds, stop, self.notifier))
+        for lt in loops:
+            lt.start()
+        try:
+            while not stop.is_set():
+                sleep(1)
+                for lt in loops:
+                    lt.ensure_alive()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            for lt in loops:
+                # Longer than a worst-case human-paced submit (~90 s): the submitter
+                # thread must finish its in-flight submit and run its browser finalizer
+                # BEFORE the main thread's fallback submitter.close() in __main__.
+                lt.join(timeout=120)
