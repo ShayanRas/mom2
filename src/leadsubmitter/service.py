@@ -1,8 +1,12 @@
 # src/leadsubmitter/service.py
 import time
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
-from .models import Outcome, LeadStatus
+from .models import Outcome, LeadStatus, LeadRecord
 from .scheduler import can_submit_now, next_gap_seconds
+
+SUBMIT_TICK_SECONDS = 5       # submitter thread cadence: cheap read-only gates
+CANARY_POLL_SECONDS = 60      # IMAP poll throttle inside the tick loop
 
 
 class Service:
@@ -17,6 +21,8 @@ class Service:
         self.rng = rng
         self._submits_since_canary = 0
         self._last_summary_day = None
+        self._last_canary_poll = None
+        self._cap_alert_day = None
 
     def startup_recovery(self):
         recovered = self.ledger.recover_attempting()
@@ -32,19 +38,29 @@ class Service:
             self.ledger.add_lead(lead)
 
     def tick(self):
-        # Active-hours/daily-cap must be evaluated in the configured LOCAL timezone, not UTC
-        # (the injected clock returns UTC). Convert before the gate.
-        now_local = self.clock().astimezone(ZoneInfo(self.config.timezone))
-        count_today = self.ledger.count_submitted_today()
-        if not can_submit_now(now_local, count_today, self.config.pacing.daily_cap,
-                              self.config.pacing.active_start_hour,
-                              self.config.pacing.active_end_hour, self.ledger.is_paused()):
-            return
+        """One submitter-side pass (runs every SUBMIT_TICK_SECONDS on the submitter
+        thread). Submits IMMEDIATELY when a lead is pending and pacing allows —
+        randomized gaps apply only BETWEEN consecutive submissions (spec §5)."""
+        now = self.clock().astimezone(timezone.utc)
+        now_local = now.astimezone(ZoneInfo(self.config.timezone))
+        self.maybe_send_daily_summary(now_local)
+        self.ingest()
+        self._maybe_poll_canary(now)
         row = self.ledger.next_pending()
         if row is None:
             return
+        paused = self.ledger.is_paused()
+        count_today = self.ledger.count_submitted_today()
+        if not can_submit_now(count_today, self.config.pacing.daily_cap, paused):
+            if not paused and count_today >= self.config.pacing.daily_cap:
+                self._maybe_alert_cap(now_local)
+            return
+        if not self._pacing_allows(now):
+            return
+        self._submit_one(row, now)
+
+    def _submit_one(self, row, now):
         self.ledger.mark_attempting(row.email_norm)     # committed BEFORE submit (at-most-once)
-        from .models import LeadRecord
         result = self.submitter.submit(
             LeadRecord(row.first_name, row.email, True, row.source_id))
         if result.outcome == Outcome.FORM_ACCEPTED:
@@ -57,12 +73,40 @@ class Service:
                 self.notifier.alert(
                     "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
                     "Investigate before resuming.")
-        # Canary cadence uses an in-memory counter (resets on restart — an accepted simplification;
-        # at worst it advances/delays one probe after a rare restart, which is immaterial).
+        # Pace the NEXT submission regardless of outcome — every attempt drove the browser.
+        gap = next_gap_seconds(self.rng, self.config.pacing.min_gap_seconds,
+                               self.config.pacing.max_gap_seconds)
+        self.ledger.set_state("next_allowed_submit_at",
+                              (now + timedelta(seconds=gap)).isoformat())
+        # Canary cadence uses an in-memory counter (resets on restart — an accepted
+        # simplification; at worst it advances/delays one probe after a rare restart).
         self._submits_since_canary += 1
         if self._submits_since_canary >= self.config.canary.every_n_leads:
             self._submits_since_canary = 0
             self.canary.send_probe()
+
+    def _pacing_allows(self, now) -> bool:
+        stamp = self.ledger.get_state("next_allowed_submit_at")
+        return (not stamp) or now >= datetime.fromisoformat(stamp)
+
+    def _maybe_poll_canary(self, now):
+        if (self._last_canary_poll
+                and (now - self._last_canary_poll).total_seconds() < CANARY_POLL_SECONDS):
+            return
+        self._last_canary_poll = now
+        self.canary.poll_once()
+        self.evaluate_canary_timeouts(self.config.canary.confirm_timeout_seconds)
+
+    def _maybe_alert_cap(self, now_local):
+        day = now_local.date().isoformat()
+        if self._cap_alert_day == day:
+            return
+        self._cap_alert_day = day
+        queued = self.ledger.count_status(LeadStatus.PENDING)
+        self.ledger.record_event("cap_hit", f"queued={queued}")
+        self.notifier.alert(
+            f"Daily cap ({self.config.pacing.daily_cap}) hit — {queued} pending lead(s) "
+            f"queued until tomorrow.")
 
     def evaluate_canary_timeouts(self, timeout_seconds: int):
         """Mark overdue pending probes as missed; pause only after >=miss_threshold

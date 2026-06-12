@@ -1,6 +1,6 @@
 # tests/test_service.py
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from leadsubmitter.service import Service
 from leadsubmitter.ledger import Ledger
@@ -21,20 +21,23 @@ class FakeSubmitter:
 
 
 class FakeCanary:
-    def __init__(self): self.sent = 0; self.confirm = True
+    def __init__(self): self.sent = 0; self.confirm = True; self.polled = 0
     def send_probe(self): self.sent += 1; return "canary-x@d.com"
-    def poll_once(self): return ["canary-x@d.com"] if self.confirm else []
+    def poll_once(self):
+        self.polled += 1
+        return ["canary-x@d.com"] if self.confirm else []
 
 
-def build(tmp_path, submitter, canary, leads=(), clock=lambda: T):
+def build(tmp_path, submitter, canary, leads=(), clock=lambda: T, daily_cap=30):
     L = Ledger(tmp_path / "l.db", clock=clock, tz="America/Toronto")
     for lead in leads:
         L.add_lead(lead)
     class Cfg:  # minimal shape used by Service
         timezone = "America/Toronto"
-        class pacing: active_start_hour=9; active_end_hour=21; daily_cap=30; \
-            min_gap_seconds=1; max_gap_seconds=1; browser_restart_every=10
+        class pacing: daily_cap=30; min_gap_seconds=60; max_gap_seconds=120; \
+            browser_restart_every=10
         class canary: every_n_leads = 2; miss_threshold = 2; confirm_timeout_seconds = 1200
+    Cfg.pacing.daily_cap = daily_cap
     svc = Service(config=Cfg, ledger=L, leadsource=None, submitter=submitter,
                   canary=canary, notifier=_Recorder(), clock=clock,
                   rng=random.Random(0))
@@ -64,16 +67,15 @@ def test_tick_does_nothing_when_paused(tmp_path):
     assert L.get_status("a@x.com") == LeadStatus.PENDING
 
 
-def test_tick_skips_outside_local_active_hours(tmp_path):
-    # 06:00 UTC == 02:00 America/Toronto -> outside the 9–21 window even though it's daytime UTC.
-    # This locks in that the gate uses LOCAL time, not the UTC clock.
+def test_tick_submits_at_night_24_7(tmp_path):
+    # 06:00 UTC == 02:00 America/Toronto. The active-hours gate is GONE (spec 2026-06-12 §5):
+    # a night lead must trigger the funnel immediately.
     early = datetime(2026, 6, 3, 6, 0, tzinfo=timezone.utc)
     sub = FakeSubmitter()
     svc, L = build(tmp_path, sub, FakeCanary(),
                    leads=[LeadRecord("A", "a@x.com", True)], clock=lambda: early)
     svc.tick()
-    assert sub.submitted == []
-    assert L.get_status("a@x.com") == LeadStatus.PENDING
+    assert sub.submitted == ["a@x.com"]
 
 
 def test_v2_challenge_pauses_and_alerts(tmp_path):
@@ -124,3 +126,62 @@ def test_daily_summary_sent_once_per_local_day(tmp_path):
     d2 = datetime(2026, 6, 4, 10, tzinfo=ZoneInfo("America/Toronto"))
     svc.maybe_send_daily_summary(d2)                 # new day -> another summary
     assert len(svc.notifier.summaries) == 2
+
+
+def test_burst_pacing_gap_between_consecutive_submits(tmp_path):
+    now = {"t": T}
+    clock = lambda: now["t"]
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(), clock=clock,
+                   leads=[LeadRecord("A", "a@x.com", True), LeadRecord("B", "b@x.com", True)])
+    svc.tick()
+    assert sub.submitted == ["a@x.com"]
+    svc.tick()                                       # same instant: gap not elapsed
+    assert sub.submitted == ["a@x.com"]
+    stamp = datetime.fromisoformat(L.get_state("next_allowed_submit_at"))
+    assert T + timedelta(seconds=60) <= stamp <= T + timedelta(seconds=120)
+    now["t"] = T + timedelta(seconds=121)            # past max gap
+    svc.tick()
+    assert sub.submitted == ["a@x.com", "b@x.com"]
+
+
+def test_pacing_stamp_survives_restart(tmp_path):
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(),
+                   leads=[LeadRecord("A", "a@x.com", True), LeadRecord("B", "b@x.com", True)])
+    svc.tick()
+    assert sub.submitted == ["a@x.com"]
+    sub2 = FakeSubmitter()
+    # "restart": a fresh Service over the SAME ledger (same db file)
+    svc2 = Service(config=svc.config, ledger=L, leadsource=None, submitter=sub2,
+                   canary=FakeCanary(), notifier=_Recorder(), clock=lambda: T,
+                   rng=random.Random(0))
+    svc2.tick()                                      # restart can't enable instant double-submit
+    assert sub2.submitted == []
+
+
+def test_cap_hit_alerts_once_per_day_and_queues(tmp_path):
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(), daily_cap=1,
+                   leads=[LeadRecord("A", "a@x.com", True), LeadRecord("B", "b@x.com", True)])
+    svc.tick()                                       # submits A (cap reached)
+    later = T + timedelta(seconds=200)
+    svc.clock = lambda: later
+    svc.tick()                                       # B blocked by cap -> one alert
+    svc.tick()                                       # still blocked -> no second alert
+    assert sub.submitted == ["a@x.com"]
+    cap_alerts = [a for a in svc.notifier.alerts if "cap" in a.lower()]
+    assert len(cap_alerts) == 1
+    assert L.get_status("b@x.com") == LeadStatus.PENDING
+
+
+def test_canary_poll_throttled_to_once_per_minute(tmp_path):
+    sub = FakeSubmitter()
+    can = FakeCanary()
+    now = {"t": T}
+    svc, L = build(tmp_path, sub, can, clock=lambda: now["t"])
+    svc.tick(); svc.tick(); svc.tick()               # same instant
+    assert can.polled == 1
+    now["t"] = T + timedelta(seconds=61)
+    svc.tick()
+    assert can.polled == 2
