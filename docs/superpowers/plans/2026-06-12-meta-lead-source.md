@@ -19,6 +19,15 @@ python.exe -m pytest -q 2>&1 | tr -d '\r'
 Baseline before Task 1: `42 passed, 1 deselected`.
 
 **Conventions that bind every task:**
+- **Red-suite window:** Tasks 2–7 intentionally leave the FULL suite red (`test_service.py`
+  still tests the old gates until Task 8 reworks it). During Tasks 2–7 run only the test
+  file(s) named in the task; full-suite green is restored at Task 8 Step 5 and required
+  from then on. Do not patch `service.py` before Task 8 to silence failures.
+- **Documented spec deviations (intentional):** spec §7 mentions a `next_allowed_at()`
+  helper in `scheduler.py` — it is inlined in `service.py` instead; spec §3 says "each
+  thread opens its own SQLite connection" — the fetcher does, while the submitter thread
+  reuses the main thread's Ledger via sequential handoff (safe: never used by two threads
+  at once; documented in Task 1's code comment).
 - TDD: failing test first, then minimal implementation.
 - Injected `clock` (returns aware-UTC datetime) and `rng` — never `datetime.now()`/`random` module calls inside logic.
 - No real network/IMAP/browser in unit tests; the `live` marker is for opt-in tests only.
@@ -62,6 +71,13 @@ def test_meta_cursor_roundtrip(tmp_path):
     assert L.get_cursor("form1") == 1750000000
     L.set_cursor("form1", 1750000099)          # upsert
     assert L.get_cursor("form1") == 1750000099
+
+
+def test_add_lead_upsert_dedupes(tmp_path):
+    L = Ledger(tmp_path / "l.db")
+    assert L.add_lead(LeadRecord("A", "a2@x.com", True)) == LeadStatus.PENDING
+    assert L.add_lead(LeadRecord("A", "a2@x.com", True)) == LeadStatus.DUPLICATE
+    assert L.add_lead(LeadRecord("B", "b2@x.com", False)) == LeadStatus.SKIPPED_NO_CONSENT
 
 
 def test_service_state_roundtrip(tmp_path):
@@ -113,6 +129,23 @@ Replace the `self.db = sqlite3.connect(str(db_path))` line in `__init__` with:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA busy_timeout=30000")
 ```
+
+Replace `add_lead` with an ATOMIC upsert — three concurrent writers now exist (fetcher
+thread, submitter-thread ingest, and the reconcile CLI in a separate process); the old
+SELECT-then-INSERT races and the loser crashes with `IntegrityError`:
+```python
+    def add_lead(self, lead: LeadRecord) -> LeadStatus:
+        status = LeadStatus.PENDING if lead.consent else LeadStatus.SKIPPED_NO_CONSENT
+        cur = self.db.execute(
+            "INSERT INTO leads(email_norm, first_name, email, source_id, status, first_seen)"
+            " VALUES (?,?,?,?,?,?) ON CONFLICT(email_norm) DO NOTHING",
+            (lead.email_norm, lead.first_name, lead.email, lead.source_id,
+             status.value, self._now_iso()))
+        self.db.commit()
+        return status if cur.rowcount == 1 else LeadStatus.DUPLICATE
+```
+(Existing dedupe tests in `test_ledger.py` keep passing — same observable behavior,
+now race-free.)
 
 Add methods (after the pause-flag section):
 ```python
@@ -208,7 +241,7 @@ def can_submit_now(count_today: int, daily_cap: int, paused: bool) -> bool:
     return count_today < daily_cap
 ```
 
-`within_active_hours` is deleted; `test_service.py` still references the old behavior — that's Task 5's job, so the FULL suite will fail until then. Only run `tests/test_scheduler.py` here.
+`within_active_hours` is deleted; `test_service.py` still exercises the old behavior — fixing it is **Task 8's** job, so the FULL suite stays red from here until Task 8 (by design — see "Conventions" at the top). Only run `tests/test_scheduler.py` here; do NOT "helpfully" patch `service.py` early.
 
 - [ ] **Step 4: Run tests**
 
@@ -474,7 +507,7 @@ def _parse_created(s) -> int:
                   lambda v: datetime.strptime(v, "%Y-%m-%dT%H:%M:%S%z")):
         try:
             return int(parse(s).timestamp())
-        except ValueError:
+        except (ValueError, TypeError):
             continue
     return 0
 ```
@@ -629,7 +662,10 @@ class GraphClient:
     def __init__(self, token, api_version="v23.0", opener=None, sleep=time.sleep):
         self.token = token
         self.api_version = api_version
-        self.opener = opener or urllib.request.urlopen
+        # The default opener has a HARD timeout: a stalled TCP connection must raise
+        # (and count a strike -> threshold alert) rather than hang the fetcher thread
+        # forever with zero notification.
+        self.opener = opener or (lambda url: urllib.request.urlopen(url, timeout=30))
         self.sleep = sleep
 
     def get(self, path_or_url: str, params: dict = None) -> dict:
@@ -778,6 +814,23 @@ def test_cursor_not_advanced_when_no_leads(tmp_path):
     src, ledger = build_source(tmp_path, pages)
     src.poll_once()
     assert ledger.get_cursor("F1") is None
+
+
+def test_boundary_repoll_has_no_side_effects(tmp_path):
+    # The 1s overlap re-serves the newest lead every cycle until a newer one arrives;
+    # archive/events/stats must not grow on the re-fetch.
+    pages = {"PAGE/leadgen_forms": [{"id": "F1"}],
+             "F1/leads": [lead_json(email="a@x.com", lead_id="L1"),
+                          lead_json(email="test@meta.com", lead_id="L2")]}
+    src, ledger = build_source(tmp_path, pages)
+    src.poll_once()
+    archive = tmp_path / "raw" / "2026-06-12.jsonl"
+    size1 = archive.stat().st_size
+    events1 = ledger.db.execute("SELECT COUNT(*) c FROM events").fetchone()["c"]
+    stats2 = src.poll_once()                     # same page re-served by FakeGraph
+    assert stats2 == {"forms": 1, "new": 0, "duplicate": 0, "test": 0, "bad": 0}
+    assert archive.stat().st_size == size1       # no duplicate archive lines
+    assert ledger.db.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == events1
 ```
 
 - [ ] **Step 2: Run to verify failure**
@@ -817,19 +870,27 @@ class MetaLeadSource:
                 [{"field": "time_created", "operator": "GREATER_THAN", "value": cursor - 1}])
         max_epoch = cursor or 0
         for lead in self.client.paginate(f"{form_id}/leads", params):
-            kind, rec = classify_lead(lead)
-            if kind == "ok":
-                status = self.ledger.add_lead(rec)
-                stats["new" if status == LeadStatus.PENDING else "duplicate"] += 1
-            elif kind == "test":
-                stats["test"] += 1
-                self.ledger.record_event("meta_test_skipped", str(lead.get("id")))
-            else:
-                stats["bad"] += 1
-                self.ledger.record_event("meta_bad_lead", json.dumps(lead)[:500])
-            self._archive(lead)
             epoch = _parse_created(lead.get("created_time"))
             max_epoch = max(max_epoch, epoch)
+            # The 1 s overlap window re-fetches boundary-second leads every cycle until a
+            # newer lead arrives. Side effects (archive, events, stats) must fire only on
+            # FIRST sight, or an idle form spams ~1,440 duplicate lines/events per day.
+            first_sight = cursor is None or epoch > cursor
+            kind, rec = classify_lead(lead)
+            if kind == "ok":
+                status = self.ledger.add_lead(rec)          # idempotent: safe on re-fetch
+                if status == LeadStatus.PENDING:
+                    stats["new"] += 1
+                    self._archive(lead)
+                elif first_sight:
+                    stats["duplicate"] += 1
+            elif first_sight:
+                stats[kind] += 1
+                if kind == "test":
+                    self.ledger.record_event("meta_test_skipped", str(lead.get("id") or ""))
+                else:
+                    self.ledger.record_event("meta_bad_lead", json.dumps(lead)[:500])
+                self._archive(lead)
         # cursor advances only AFTER the page's leads are added + archived (spec §4.2.8)
         if max_epoch and max_epoch != (cursor or 0):
             self.ledger.set_cursor(form_id, max_epoch)
@@ -1259,13 +1320,13 @@ def test_run_forever_runs_fetcher_loop_when_provided(tmp_path):
     assert len(ticks) >= 2
 
 
-def test_loop_thread_survives_exceptions_and_alerts(tmp_path):
+def test_loop_thread_survives_exceptions_and_alerts_once_per_streak(tmp_path):
     from leadsubmitter.service import _LoopThread
     rec = _Recorder()
     calls = []
     def flaky():
         calls.append(1)
-        if len(calls) == 1:
+        if len(calls) <= 2:                       # two consecutive errors -> ONE alert
             raise RuntimeError("boom")
     stop = threading.Event()
     lt = _LoopThread("test", flaky, interval=0.01, stop=stop, notifier=rec)
@@ -1275,8 +1336,8 @@ def test_loop_thread_survives_exceptions_and_alerts(tmp_path):
         _time.sleep(0.02)
     stop.set()
     lt.join(5)
-    assert len(calls) >= 3                            # kept ticking after the exception
-    assert any("boom" in a for a in rec.alerts)
+    assert len(calls) >= 3                            # kept ticking after the exceptions
+    assert len([a for a in rec.alerts if "boom" in a]) == 1   # one alert per error streak
 ```
 
 - [ ] **Step 2: Run to verify failure**
@@ -1307,8 +1368,15 @@ class _LoopThread:
             while not self.stop.is_set():
                 try:
                     self.fn()
+                    self._erroring = False
                 except Exception as e:
-                    self.notifier.alert(f"{self.name} loop error (will keep running): {e!r}")
+                    # Alert ONCE per error streak (a 5 s loop must not page every 5 s —
+                    # e.g. a malformed file in data/leads raises identically every tick).
+                    if not self._erroring:
+                        self._erroring = True
+                        self.notifier.alert(
+                            f"{self.name} loop error (will keep running; alerting once "
+                            f"until recovery): {e!r}")
                 self.stop.wait(self.interval)
         finally:
             if self.finalizer:
@@ -1318,13 +1386,18 @@ class _LoopThread:
                     pass
 
     def start(self):
+        self._erroring = False
         self.thread = threading.Thread(target=self._run, name=self.name, daemon=True)
         self.thread.start()
 
     def ensure_alive(self):
         if self.thread and not self.thread.is_alive() and not self.stop.is_set():
-            self.notifier.alert(f"{self.name} thread died — restarting it.")
-            self.start()
+            self.restarts = getattr(self, "restarts", 0) + 1
+            self.notifier.alert(f"{self.name} thread died — restarting it "
+                                f"(restart #{self.restarts}).")
+            self.stop.wait(min(30, 2 ** self.restarts))   # backoff, abortable on shutdown
+            if not self.stop.is_set():
+                self.start()
 
     def join(self, timeout=None):
         if self.thread:
@@ -1354,7 +1427,10 @@ class _LoopThread:
         finally:
             stop.set()
             for lt in loops:
-                lt.join(timeout=15)
+                # Longer than a worst-case human-paced submit (~90 s): the submitter
+                # thread must finish its in-flight submit and run its browser finalizer
+                # BEFORE the main thread's fallback submitter.close() in __main__.
+                lt.join(timeout=120)
 ```
 
 - [ ] **Step 4: Run tests**
@@ -1541,6 +1617,7 @@ def row_to_lead(row: dict) -> Tuple[str, Optional[LeadRecord]]:
 def reconcile(ledger, rows, dry_run: bool = False) -> dict:
     report = {"rows": 0, "new_enqueued": 0, "already_known": 0,
               "test_skipped": 0, "bad_rows": 0}
+    seen = set()        # in-sheet duplicate emails: dry-run must match the real run
     for row in rows:
         report["rows"] += 1
         kind, rec = row_to_lead(row)
@@ -1551,7 +1628,8 @@ def reconcile(ledger, rows, dry_run: bool = False) -> dict:
             report["bad_rows"] += 1
             continue
         if dry_run:
-            known = ledger.get_status(rec.email_norm) is not None
+            known = rec.email_norm in seen or ledger.get_status(rec.email_norm) is not None
+            seen.add(rec.email_norm)
             report["already_known" if known else "new_enqueued"] += 1
         else:
             status = ledger.add_lead(rec)
@@ -1762,7 +1840,13 @@ def main(argv=None):
             return run_probe(cfg, canary)
         service.run_forever(fetcher_loop=fetcher_loop)
     finally:
-        submitter.close()                # idempotent; submitter thread already closed via finalizer
+        try:
+            # No-op after the submitter thread's finalizer ran. If the 120 s join timed
+            # out mid-submit, this cross-thread close would raise (Playwright sync API
+            # is thread-bound) — swallow it; the process is exiting anyway.
+            submitter.close()
+        except Exception:
+            pass
     return 0
 
 
@@ -1842,7 +1926,11 @@ META_ACCESS_TOKEN=
 python -m leadsubmitter reconcile leads.xlsx config.toml --dry-run   # preview
 python -m leadsubmitter reconcile leads.xlsx config.toml             # enqueue missing
 ```
-State that the active-hours window is gone (24/7 submission) and that pacing now means gaps between consecutive submissions only. Update `docs/ops/windows-task-scheduler.md` if it mentions active hours.
+State that the active-hours window is gone (24/7 submission) and that pacing now means gaps between consecutive submissions only. Add an explicit migration line for the operator's existing `config.toml`: *delete `active_start_hour`/`active_end_hour`, set `max_gap_seconds = 300`, add the `[meta]` section.*
+
+`docs/ops/windows-task-scheduler.md` needs **no change** — its only "active hours" mention is *Windows Update* active hours (a reboot-deferral setting), which must stay. Do not touch it.
+
+Known follow-up (out of scope — `canary.py` is frozen): `ImapInboxReader` opens `IMAP4_SSL` without a socket timeout; a stalled IMAP connection could hang the submitter thread. Note it in README under "Known limitations".
 
 - [ ] **Step 5: Full suite + commit**
 
