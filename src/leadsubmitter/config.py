@@ -45,6 +45,7 @@ class CanaryCfg:
     folders: tuple = ("INBOX", "Junk")      # search Inbox AND Junk to avoid false misses
     imap_user: str = ""
     imap_password: str = ""
+    enabled: bool = True                    # False = no IMAP poll, no canary probes (bring-up)
 
 
 @dataclass
@@ -121,6 +122,7 @@ def load_config(path: Path) -> Config:
             folders=tuple(can.get("folders", ["INBOX", "Junk"])),
             imap_user=os.environ.get("LS_IMAP_USER", ""),
             imap_password=os.environ.get("LS_IMAP_PASSWORD", ""),
+            enabled=bool(can.get("enabled", True)),
         ),
         notifier=NotifierCfg(
             kind=notif.get("kind", "console"),
