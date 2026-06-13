@@ -162,7 +162,11 @@ def resolve_page_token(client, page_id):
     token (the natural, non-expiring credential); we exchange it for the Page token via
     /{page_id}?fields=access_token. A Page token derived from a System User token also never
     expires. If the exchange fails — the configured token is ALREADY a Page token, or lacks
-    permission to read it — fall back to using it as-is."""
+    permission to read it — fall back to using it as-is.
+
+    Resolved once at fetcher startup (not retried until restart): a transient failure here
+    falls back to the configured token, which then 190s on the first poll and trips the
+    FetcherLoop's loud token alert — surfaced, not silent."""
     try:
         data = client.get(page_id, {"fields": "access_token"})
         return data.get("access_token") or client.token
