@@ -17,10 +17,14 @@ max_gap_seconds = 300
 browser_restart_every = 10         # restart Chrome every N submits
 
 [meta]
-page_id = "YOUR_FACEBOOK_PAGE_ID"
+page_id = "YOUR_FACEBOOK_PAGE_ID"  # numeric Page ID (token's /me/accounts shows it)
 api_version = "v23.0"
 poll_seconds = 60
 failure_alert_threshold = 5
+initial_lookback_days = 5          # on first run, only submit leads from the last N days
+                                   # (0 = backfill ALL historical leads on the form)
+# META_ACCESS_TOKEN (.env) may be a System User token — the service auto-derives the
+# non-expiring Page token it needs.
 
 [canary]
 domain = "canary.yourdomain.com"   # catch-all -> one inbox; PLAIN local-parts only

@@ -85,3 +85,15 @@ def test_reconcile_unsupported_extension_friendly_error(tmp_path, capsys):
     out = capsys.readouterr().out
     assert ".csv or .xlsx" in out
     assert "Traceback" not in out
+
+
+def test_resume_does_not_build_meta_fetcher(tmp_path, monkeypatch):
+    # --resume / --probe are recovery levers; they must NOT trigger the fetcher's live
+    # page-token network call. Monkeypatch _build_fetcher to explode if reached.
+    import leadsubmitter.__main__ as m
+    cfg = write_config(tmp_path)
+    def boom(*a, **k):
+        raise AssertionError("_build_fetcher must not run on --resume")
+    monkeypatch.setattr(m, "_build_fetcher", boom)
+    rc = m.main(["--resume", str(cfg)])
+    assert rc == 0

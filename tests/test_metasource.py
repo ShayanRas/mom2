@@ -284,3 +284,101 @@ def test_unexpected_exception_counts_and_never_propagates(tmp_path):
     assert len(n.alerts) == 1
     events = ledger.db.execute("SELECT kind FROM events").fetchall()
     assert all(e["kind"] == "meta_fetch_error" for e in events) and len(events) == 3
+
+
+# ---- Page-token derivation + initial lookback window ----
+from leadsubmitter.metasource import resolve_page_token, _parse_created
+
+
+def test_resolve_page_token_exchanges_for_page_token():
+    op = FakeOpener([{"access_token": "PAGE-TOK", "id": "PID"}])
+    c = GraphClient("USER-TOK", opener=op, sleep=lambda s: None)
+    assert resolve_page_token(c, "PID") == "PAGE-TOK"
+    assert "/PID?" in op.calls[0]
+    assert "access_token=USER-TOK" in op.calls[0]   # exchange is done with the configured token
+
+
+def test_resolve_page_token_falls_back_when_exchange_errors():
+    op = FakeOpener([http_error(400, code=190)])
+    c = GraphClient("ALREADY-A-PAGE-TOK", opener=op, sleep=lambda s: None)
+    assert resolve_page_token(c, "PID") == "ALREADY-A-PAGE-TOK"
+
+
+def test_resolve_page_token_falls_back_when_no_token_field():
+    op = FakeOpener([{"id": "PID"}])                # response lacks access_token
+    c = GraphClient("ORIG", opener=op, sleep=lambda s: None)
+    assert resolve_page_token(c, "PID") == "ORIG"
+
+
+class FilteringFakeGraph:
+    """Like FakeGraph but honors the time_created GREATER_THAN filter server-side,
+    the way the real Graph API does — so lookback floor behavior is faithfully tested."""
+    def __init__(self, pages): self.pages = pages; self.requests = []
+    def paginate(self, path, params=None):
+        params = params or {}
+        self.requests.append((path, params))
+        items = self.pages.get(path, [])
+        filt = params.get("filtering")
+        if filt:
+            floor = _json.loads(filt)[0]["value"]
+            items = [i for i in items if _parse_created(i.get("created_time")) > floor]
+        return iter(items)
+
+
+def lead_at(ts, email, lead_id):
+    j = lead_json(email=email, lead_id=lead_id)
+    j["created_time"] = ts
+    return j
+
+
+def _lookback_source(tmp_path, pages, days):
+    ledger = Ledger(tmp_path / "l.db", clock=lambda: T)
+    src = MetaLeadSource(FilteringFakeGraph(pages), page_id="PAGE", ledger=ledger,
+                         archive_dir=tmp_path / "raw", clock=lambda: T,
+                         tz="America/Toronto", initial_lookback_days=days)
+    return src, ledger
+
+
+def test_initial_lookback_floors_first_fetch(tmp_path):
+    # T = 2026-06-12 15:00 UTC; 5-day window cutoff ~2026-06-07 15:00
+    pages = {
+        "PAGE/leadgen_forms": [{"id": "F1"}],
+        "F1/leads": [
+            lead_at("2026-06-01T12:00:00+0000", "old@x.com", "OLD"),    # outside window
+            lead_at("2026-06-11T12:00:00+0000", "new@x.com", "NEW"),    # inside window
+        ],
+    }
+    src, ledger = _lookback_source(tmp_path, pages, days=5)
+    stats = src.poll_once()
+    assert stats["new"] == 1
+    assert ledger.get_status("new@x.com") == LeadStatus.PENDING
+    assert ledger.get_status("old@x.com") is None                       # baselined, never enqueued
+    cutoff = int(T.timestamp()) - 5 * 86400
+    req = [r for r in src.client.requests if r[0] == "F1/leads"][0]
+    filt = _json.loads(req[1]["filtering"])
+    assert filt == [{"field": "time_created", "operator": "GREATER_THAN", "value": cutoff - 1}]
+
+
+def test_initial_lookback_locks_window_as_cursor_when_no_in_window_leads(tmp_path):
+    pages = {
+        "PAGE/leadgen_forms": [{"id": "F1"}],
+        "F1/leads": [lead_at("2026-06-01T12:00:00+0000", "old@x.com", "OLD")],  # all outside
+    }
+    src, ledger = _lookback_source(tmp_path, pages, days=5)
+    src.poll_once()
+    cutoff = int(T.timestamp()) - 5 * 86400
+    assert ledger.get_cursor("F1") == cutoff                            # floor persisted as cursor
+    assert ledger.get_status("old@x.com") is None
+
+
+def test_no_lookback_fetches_all_history(tmp_path):
+    pages = {
+        "PAGE/leadgen_forms": [{"id": "F1"}],
+        "F1/leads": [lead_at("2024-01-01T12:00:00+0000", "old@x.com", "OLD")],
+    }
+    src, ledger = _lookback_source(tmp_path, pages, days=0)             # 0 = all history
+    stats = src.poll_once()
+    assert stats["new"] == 1
+    assert ledger.get_status("old@x.com") == LeadStatus.PENDING
+    req = [r for r in src.client.requests if r[0] == "F1/leads"][0]
+    assert "filtering" not in req[1]

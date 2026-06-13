@@ -25,8 +25,9 @@ def _build(cfg):
                             cfg.canary.imap_password, folders=cfg.canary.folders)
     canary = Canary(cfg.canary.domain, cfg.canary.sender_match, submitter, inbox, ledger, rng)
     service = Service(cfg, ledger, leadsource, submitter, canary, notifier, clock, rng)
-    fetcher_loop = _build_fetcher(cfg, notifier, clock)
-    return service, submitter, canary, cfg, fetcher_loop
+    # NB: the Meta fetcher is built LATER, only on the run path — it makes a live Graph API
+    # call (page-token exchange), which must not gate --probe / --resume.
+    return service, submitter, canary, cfg
 
 
 def _build_fetcher(cfg, notifier, clock):
@@ -36,11 +37,16 @@ def _build_fetcher(cfg, notifier, clock):
     if not cfg.meta.access_token:
         print("[warn] [meta] configured but META_ACCESS_TOKEN missing — Meta fetching DISABLED.")
         return None
-    from .metasource import GraphClient, MetaLeadSource, FetcherLoop
+    from .metasource import GraphClient, MetaLeadSource, FetcherLoop, resolve_page_token
     fetch_ledger = Ledger(cfg.paths.db_path, clock=clock, tz=cfg.timezone)
-    client = GraphClient(cfg.meta.access_token, cfg.meta.api_version)
+    # Reading leads needs a PAGE token; exchange the configured System User token for one
+    # (non-expiring). resolve_page_token falls back to the token as-is if it's already a Page token.
+    page_token = resolve_page_token(
+        GraphClient(cfg.meta.access_token, cfg.meta.api_version), cfg.meta.page_id)
+    client = GraphClient(page_token, cfg.meta.api_version)
     source = MetaLeadSource(client, cfg.meta.page_id, fetch_ledger,
-                            cfg.paths.meta_raw_dir, clock, cfg.timezone)
+                            cfg.paths.meta_raw_dir, clock, cfg.timezone,
+                            initial_lookback_days=cfg.meta.initial_lookback_days)
     return FetcherLoop(source, fetch_ledger, notifier,
                        failure_alert_threshold=cfg.meta.failure_alert_threshold,
                        poll_seconds=cfg.meta.poll_seconds)
@@ -99,7 +105,7 @@ def main(argv=None):
     load_env_file()                      # load .env secrets BEFORE reading config
     cfg = load_config(Path(config_path))
 
-    service, submitter, canary, cfg, fetcher_loop = _build(cfg)
+    service, submitter, canary, cfg = _build(cfg)
     try:
         if resume_mode:
             service.ledger.set_paused(False, "manual resume")
@@ -107,6 +113,8 @@ def main(argv=None):
             return 0
         if probe_mode:
             return run_probe(cfg, canary)
+        # Build the Meta fetcher only here (its page-token exchange hits the network).
+        fetcher_loop = _build_fetcher(cfg, service.notifier, service.clock)
         service.run_forever(fetcher_loop=fetcher_loop)
     finally:
         try:
