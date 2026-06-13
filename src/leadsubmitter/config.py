@@ -30,6 +30,8 @@ class MetaCfg:
     poll_seconds: int = 60
     failure_alert_threshold: int = 5
     access_token: str = ""
+    initial_lookback_days: int = 0          # first sight of a form: only pull leads newer than
+                                            # now - N days (0 = all history)
 
 
 @dataclass
@@ -101,6 +103,7 @@ def load_config(path: Path) -> Config:
             poll_seconds=int(m.get("poll_seconds", 60)),
             failure_alert_threshold=int(m.get("failure_alert_threshold", 5)),
             access_token=os.environ.get("META_ACCESS_TOKEN", ""),
+            initial_lookback_days=int(m.get("initial_lookback_days", 0)),
         )
     return Config(
         target_url=data["target_url"],

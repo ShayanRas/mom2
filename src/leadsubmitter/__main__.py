@@ -36,11 +36,16 @@ def _build_fetcher(cfg, notifier, clock):
     if not cfg.meta.access_token:
         print("[warn] [meta] configured but META_ACCESS_TOKEN missing — Meta fetching DISABLED.")
         return None
-    from .metasource import GraphClient, MetaLeadSource, FetcherLoop
+    from .metasource import GraphClient, MetaLeadSource, FetcherLoop, resolve_page_token
     fetch_ledger = Ledger(cfg.paths.db_path, clock=clock, tz=cfg.timezone)
-    client = GraphClient(cfg.meta.access_token, cfg.meta.api_version)
+    # Reading leads needs a PAGE token; exchange the configured System User token for one
+    # (non-expiring). resolve_page_token falls back to the token as-is if it's already a Page token.
+    page_token = resolve_page_token(
+        GraphClient(cfg.meta.access_token, cfg.meta.api_version), cfg.meta.page_id)
+    client = GraphClient(page_token, cfg.meta.api_version)
     source = MetaLeadSource(client, cfg.meta.page_id, fetch_ledger,
-                            cfg.paths.meta_raw_dir, clock, cfg.timezone)
+                            cfg.paths.meta_raw_dir, clock, cfg.timezone,
+                            initial_lookback_days=cfg.meta.initial_lookback_days)
     return FetcherLoop(source, fetch_ledger, notifier,
                        failure_alert_threshold=cfg.meta.failure_alert_threshold,
                        poll_seconds=cfg.meta.poll_seconds)

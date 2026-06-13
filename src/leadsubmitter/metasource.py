@@ -157,16 +157,31 @@ class GraphClient:
             page = self.get(nxt)
 
 
+def resolve_page_token(client, page_id):
+    """Reading leads requires a PAGE access token. The operator configures a System User
+    token (the natural, non-expiring credential); we exchange it for the Page token via
+    /{page_id}?fields=access_token. A Page token derived from a System User token also never
+    expires. If the exchange fails — the configured token is ALREADY a Page token, or lacks
+    permission to read it — fall back to using it as-is."""
+    try:
+        data = client.get(page_id, {"fields": "access_token"})
+        return data.get("access_token") or client.token
+    except GraphError:
+        return client.token
+
+
 class MetaLeadSource:
     """One poll cycle over all leadgen forms of a Page (spec §4.2)."""
 
-    def __init__(self, client, page_id, ledger, archive_dir, clock, tz):
+    def __init__(self, client, page_id, ledger, archive_dir, clock, tz,
+                 initial_lookback_days=0):
         self.client = client
         self.page_id = page_id
         self.ledger = ledger
         self.archive_dir = Path(archive_dir)
         self.clock = clock
         self.tz = ZoneInfo(tz)
+        self.initial_lookback_days = initial_lookback_days
 
     def poll_once(self) -> dict:
         stats = {"forms": 0, "new": 0, "duplicate": 0, "test": 0, "bad": 0}
@@ -178,20 +193,28 @@ class MetaLeadSource:
 
     def _poll_form(self, form_id: str, stats: dict):
         cursor = self.ledger.get_cursor(form_id)
+        # On FIRST sight of a form (no cursor) with a lookback window configured, floor the
+        # fetch at now - N days rather than pulling all history — otherwise the service would
+        # backfill years of old leads into the funnel. The floor is persisted as the cursor
+        # (below) so the window sticks even across a DB wipe / restart.
+        if cursor is None and self.initial_lookback_days > 0:
+            floor = int(self.clock().timestamp()) - self.initial_lookback_days * 86400
+        else:
+            floor = cursor
         params = {"fields": "id,created_time,field_data"}
-        if cursor is not None:
+        if floor is not None:
             # 1 s overlap: GREATER_THAN on the exact max could skip a same-second lead
             # that arrived after our fetch; the ledger dedupe absorbs the re-fetch.
             params["filtering"] = json.dumps(
-                [{"field": "time_created", "operator": "GREATER_THAN", "value": cursor - 1}])
-        max_epoch = cursor or 0
+                [{"field": "time_created", "operator": "GREATER_THAN", "value": floor - 1}])
+        max_epoch = floor or 0
         for lead in self.client.paginate(f"{form_id}/leads", params):
             epoch = _parse_created(lead.get("created_time"))
             max_epoch = max(max_epoch, epoch)
             # The 1 s overlap window re-fetches boundary-second leads every cycle until a
             # newer lead arrives. Side effects (archive, events, stats) must fire only on
             # FIRST sight, or an idle form spams ~1,440 duplicate lines/events per day.
-            first_sight = cursor is None or epoch > cursor
+            first_sight = floor is None or epoch > floor
             kind, rec = classify_lead(lead)
             if kind == "ok":
                 status = self.ledger.add_lead(rec)          # idempotent: safe on re-fetch
