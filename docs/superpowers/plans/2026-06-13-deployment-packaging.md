@@ -377,17 +377,17 @@ git commit -m "feat: status (live dashboard) and selftest subcommands"
             args=["--window-position=-32000,-32000", "--window-size=1280,800"])
 ```
 
-- [ ] **Step 2: Validate live (manual — required before commit).**
+- [ ] **Step 2: Validate live (MANDATORY before commit — not skippable).**
 
-This is IO not covered by unit tests. Run one real submit and confirm it still reaches `/thankyou`:
+Off-screen placement could in principle affect the reCAPTCHA score, so this must be confirmed against the real funnel, not assumed. First the unit suite (no logic changed):
 ```bash
-python.exe -m pytest -q 2>&1 | tr -d '\r'   # unit suite still green (no behavior change to logic)
+python.exe -m pytest -q 2>&1 | tr -d '\r'
 ```
-Then, on the operator machine (or this one), re-queue one already-submitted lead and run the service briefly, OR run the existing live submitter test:
+Then the existing live harness (`tests/test_submitter_live.py`, `submit_raw` → real submit; dedup-safe):
 ```bash
 LS_LIVE_EMAIL=srastgou@gmail.com python.exe -m pytest -m live tests/test_submitter_live.py -v 2>&1 | tr -d '\r'
 ```
-Expected: the live test returns `form_accepted` (window is invisible but the submit still lands). If the score drops (rejected), fall back to `args=["--start-minimized"]` or an on-screen minimized window and re-test.
+Expected: `form_accepted` (the window is off-screen/invisible but the submit still lands at `/thankyou`). **If it comes back `rejected`, the off-screen window hurt the score** — fall back to `args=["--start-minimized"]` (on-screen but minimized) and re-run the live test until it lands. Do not commit until a live `form_accepted` is observed.
 
 - [ ] **Step 3: Commit**
 
@@ -439,14 +439,30 @@ $repo = (Resolve-Path "$PSScriptRoot\..").Path
 Set-Location $repo
 Write-Host "Repo: $repo"
 
-# 1. Prerequisites (Python + Chrome) via winget if missing
+# 1. Prerequisites (Python + Chrome) via winget if missing.
+#    winget does NOT refresh the current shell's PATH, so re-read it after each install,
+#    and fail loudly (don't silently abort mid-script) if python still isn't visible.
+function Refresh-Path {
+  $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" +
+              [Environment]::GetEnvironmentVariable("Path","User")
+}
 function Need($cmd) { return -not (Get-Command $cmd -ErrorAction SilentlyContinue) }
 if (Need python) {
-  Write-Host "Installing Python..."; winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
+  Write-Host "Installing Python..."
+  winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
+  Refresh-Path
+}
+if (Need python) {
+  throw "Python was installed but isn't on PATH in this shell. Close this window, open a NEW elevated PowerShell, and re-run install.ps1."
 }
 $chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
 if (-not (Test-Path $chrome)) {
-  Write-Host "Installing Google Chrome..."; winget install -e --id Google.Chrome --accept-source-agreements --accept-package-agreements
+  Write-Host "Installing Google Chrome..."
+  winget install -e --id Google.Chrome --accept-source-agreements --accept-package-agreements
+  Refresh-Path
+}
+if (-not (Test-Path $chrome)) {
+  throw "Google Chrome not found at $chrome after install. Install Chrome, then re-run install.ps1."
 }
 
 # 2. Secrets/config must already exist (never created here, never in git)
@@ -468,13 +484,18 @@ $trigger = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
   -DontStopOnIdleEnd -ExecutionTimeLimit ([TimeSpan]::Zero) `
   -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+# -RunLevel Limited (normal user): headful Chrome needs the interactive desktop SESSION,
+# not admin. Highest can spawn a separately-rendered elevated session — wrong for our case.
 Register-ScheduledTask -TaskName "LeadSubmitter" -Action $action -Trigger $trigger `
   -Settings $settings -RunLevel Limited -Force | Out-Null
 Write-Host "Scheduled task 'LeadSubmitter' registered (starts at logon, restarts on crash)."
 
-# 6. Power: never sleep, lid close = do nothing, disk never off (on AC)
+# 6. Power (on AC): never sleep, screen-off allowed (harmless for headful Chrome), disk never off,
+#    lid close = do nothing so she can shut the lid overnight and it keeps running.
 powercfg /change standby-timeout-ac 0
+powercfg /change monitor-timeout-ac 0
 powercfg /change disk-timeout-ac 0
+# SUB_BUTTONS / LIDACTION friendly aliases; GUIDs (4f971e89-... / 5ca83367-...) if aliases fail on some SKUs.
 powercfg /SETACVALUEINDEX SCHEME_CURRENT SUB_BUTTONS LIDACTION 0
 powercfg /SETACTIVE SCHEME_CURRENT
 
@@ -485,10 +506,20 @@ $sc = $ws.CreateShortcut("$desktop\Lead Submitter Status.lnk")
 $sc.TargetPath = "$repo\installer\status.bat"; $sc.WorkingDirectory = $repo; $sc.Save()
 Write-Host "Desktop shortcut 'Lead Submitter Status' created."
 
-# 8. Start it now and show status
+# 8. Start it now and wait for a FRESH heartbeat before showing status (cold Chrome launch +
+#    page-token exchange can take a while on a fresh laptop — a fixed sleep can show a false STOPPED).
 Start-ScheduledTask -TaskName "LeadSubmitter"
-Start-Sleep -Seconds 20
+Write-Host "Starting service and waiting for it to come alive (up to 90s)..."
+$alive = $false
+foreach ($i in 1..18) {
+  Start-Sleep -Seconds 5
+  python -m leadsubmitter status --once config.toml | Out-Null
+  if ((python -c "import sys,sqlite3,datetime; d=sqlite3.connect('data/ledger.sqlite3'); r=d.execute(\"select value from service_state where key='last_heartbeat'\").fetchone(); print('1' if r and (datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(r[0])).total_seconds()<120 else '0')") -eq "1") {
+    $alive = $true; break
+  }
+}
 python -m leadsubmitter status --once config.toml
+if (-not $alive) { Write-Warning "Service did not report a heartbeat yet - check data\run.log." }
 Write-Host "`nInstall complete. It will now run at every logon and restart itself if it crashes."
 ```
 
@@ -548,11 +579,16 @@ Notes:
   - No auto-logon: after a reboot it starts at the next logon.
 ```
 
-- [ ] **Step 2: Update `docs/ops/windows-task-scheduler.md`** — add a one-line pointer at the top:
+- [ ] **Step 2: Update `docs/ops/windows-task-scheduler.md`** — add a pointer at the top AND reconcile the privilege level (the doc's manual steps use `-RunLevel Highest`; `install.ps1` deliberately uses `Limited`):
 
 ```
 > The `installer/install.ps1` script now automates everything below (task registration,
 > power settings, status shortcut). This document remains as the manual reference.
+>
+> NOTE: install.ps1 registers the task with -RunLevel **Limited** (normal user), not Highest.
+> Headful Chrome needs the interactive desktop session, NOT admin rights; "highest privileges"
+> can launch a separately-rendered elevated session. If you register the task by hand, prefer
+> Limited / leave "Run with highest privileges" UNchecked.
 ```
 
 - [ ] **Step 3: Commit**
@@ -567,6 +603,6 @@ git commit -m "docs: operator deploy runbook (install/update/status)"
 ## Final verification (after all tasks)
 
 1. `python.exe -m pytest -q 2>&1 | tr -d '\r'` — everything passes (112 passed, 2 deselected: 104 baseline + 1 heartbeat + 5 status + 2 main).
-2. Live: `python.exe -m pytest -m live tests/test_submitter_live.py -v` — minimized Chrome still lands `form_accepted` (operator-run; skip if not validating now).
+2. Live (MANDATORY — Task 4 gate): `LS_LIVE_EMAIL=<address> python.exe -m pytest -m live tests/test_submitter_live.py -v` — off-screen Chrome still lands `form_accepted`. Must pass before merge.
 3. Code review (requesting-code-review) against this plan + spec — iterate until ALL GREEN.
 4. Merge `feat/deployment-packaging` -> `main` (finishing-a-development-branch).
