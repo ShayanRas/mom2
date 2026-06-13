@@ -2,16 +2,16 @@
 from leadsubmitter.submitter import classify_result, fill_plan
 from leadsubmitter.models import LeadRecord, Outcome
 
-def test_classify_success_on_send_marker():
-    r = classify_result("https://www.baharehvajed.ca/send?hash=abc", "/send?hash=")
+def test_classify_success_on_marker():
+    r = classify_result("https://www.baharehvajed.ca/thankyou", "/thankyou")
     assert r == Outcome.FORM_ACCEPTED
 
 def test_classify_rejected_when_no_marker():
-    r = classify_result("https://www.baharehvajed.ca/", "/send?hash=")
+    r = classify_result("https://www.baharehvajed.ca/", "/thankyou")
     assert r == Outcome.REJECTED
 
 def test_classify_rejected_on_none_url():
-    assert classify_result(None, "/send?hash=") == Outcome.REJECTED
+    assert classify_result(None, "/thankyou") == Outcome.REJECTED
 
 def test_fill_plan_excludes_honeypot_and_includes_fields():
     lead = LeadRecord("Ada Lovelace", "ada@x.com", True)

@@ -79,7 +79,7 @@ class PatchrightSubmitter:
     def _human_type(self, page, selector: str, text: str):
         el = page.locator(selector).first
         el.click()
-        el.type(text, delay=self.rng.randint(90, 160))
+        el.type(text, delay=self.rng.randint(20, 55))
 
     def _detect_v2_challenge(self, page) -> bool:
         # Defensive: the spike found NO v2 fallback on this page, but if the v3 score drops a v2
@@ -96,20 +96,26 @@ class PatchrightSubmitter:
         page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
         try:
             page.goto(self.config.target_url, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(self.rng.randint(2500, 4500))
+            page.wait_for_timeout(self.rng.randint(800, 1500))
             self._human_type(page, FIRST_NAME_SEL, effective_name(first_name))
-            page.wait_for_timeout(self.rng.randint(600, 1200))
+            page.wait_for_timeout(self.rng.randint(250, 500))
             self._human_type(page, EMAIL_SEL, email)
-            page.wait_for_timeout(self.rng.randint(500, 1000))
+            page.wait_for_timeout(self.rng.randint(200, 450))
             page.locator(CONSENT_SEL).first.check(force=True)
             # Honeypot is never touched.
-            page.wait_for_timeout(self.rng.randint(800, 1500))
+            page.wait_for_timeout(self.rng.randint(300, 700))
             try:
                 with page.expect_response(lambda r: "/submit/" in r.url, timeout=20000):
                     page.locator(SUBMIT_SEL).first.click()
             except Exception:
                 pass
-            page.wait_for_timeout(5000)
+            # The redirect to the success page lags the POST 302 — actively wait for the
+            # success URL rather than reading page.url once after a fixed sleep (a too-early
+            # read marked real successes REJECTED). Returns the instant the redirect lands.
+            try:
+                page.wait_for_url(f"**{self.config.success_marker}**", timeout=15000)
+            except Exception:
+                pass
             final_url = page.url
             outcome = classify_result(final_url, self.config.success_marker)
             if outcome != Outcome.FORM_ACCEPTED and self._detect_v2_challenge(page):

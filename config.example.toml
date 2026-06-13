@@ -1,6 +1,6 @@
 # config.example.toml  (copy to config.toml and edit)
 target_url = "https://www.baharehvajed.ca/"
-success_marker = "/send?hash="
+success_marker = "/thankyou"       # the funnel's post-submit success URL
 timezone = "America/Toronto"
 
 [paths]
