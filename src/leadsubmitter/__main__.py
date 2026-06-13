@@ -155,35 +155,34 @@ def run_status(args) -> int:
 
 
 def _interactive_resubmit(ledger, resolve_targets, requeue_targets):
-    print("  Re-submit which?")
-    print("    - emails:   space-separated   (e.g. a@x.com b@y.com)")
-    print("    - last N:   e.g.  last 5")
-    print("    - a status: e.g.  status needs_review")
-    print("    - blank to cancel")
+    # Whole body guarded: any input() (incl. the "(enter to continue)" prompts) hitting
+    # EOF/Ctrl-C just returns to the panel instead of escaping as an uncaught traceback.
     try:
+        print("  Re-submit which?")
+        print("    - emails:   space-separated   (e.g. a@x.com b@y.com)")
+        print("    - last N:   e.g.  last 5")
+        print("    - a status: e.g.  status needs_review")
+        print("    - blank to cancel")
         spec = input("  > ").strip()
-    except (EOFError, KeyboardInterrupt):
-        return
-    if not spec:
-        return
-    r = resolve_targets(ledger, spec)
-    if r["error"]:
-        print("  ! " + r["error"]); input("  (enter to continue) "); return
-    if r["unknown"]:
-        print("  ! not found (skipped): " + ", ".join(r["unknown"]))
-    if not r["emails"]:
-        print("  nothing to re-submit."); input("  (enter to continue) "); return
-    print(f"  These {len(r['emails'])} lead(s) will be re-queued:")
-    print("    " + ", ".join(r["emails"][:20]) + (" ..." if len(r["emails"]) > 20 else ""))
-    try:
+        if not spec:
+            return
+        r = resolve_targets(ledger, spec)
+        if r["error"]:
+            print("  ! " + r["error"]); input("  (enter to continue) "); return
+        if r["unknown"]:
+            print("  ! not found (skipped): " + ", ".join(r["unknown"]))
+        if not r["emails"]:
+            print("  nothing to re-submit."); input("  (enter to continue) "); return
+        print(f"  These {len(r['emails'])} lead(s) will be re-queued:")
+        print("    " + ", ".join(r["emails"][:20]) + (" ..." if len(r["emails"]) > 20 else ""))
         confirm = input("  Type 'yes' to confirm: ").strip().lower()
+        if confirm != "yes":
+            print("  cancelled."); input("  (enter to continue) "); return
+        n = requeue_targets(ledger, r["emails"])
+        print(f"  Re-queued {n} lead(s). The service will re-submit them shortly.")
+        input("  (enter to continue) ")
     except (EOFError, KeyboardInterrupt):
         return
-    if confirm != "yes":
-        print("  cancelled."); input("  (enter to continue) "); return
-    n = requeue_targets(ledger, r["emails"])
-    print(f"  Re-queued {n} lead(s). The service will re-submit them shortly.")
-    input("  (enter to continue) ")
 
 
 def run_selftest(args) -> int:
