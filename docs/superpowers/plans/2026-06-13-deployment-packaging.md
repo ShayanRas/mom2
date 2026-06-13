@@ -508,15 +508,16 @@ Write-Host "Desktop shortcut 'Lead Submitter Status' created."
 
 # 8. Start it now and wait for a FRESH heartbeat before showing status (cold Chrome launch +
 #    page-token exchange can take a while on a fresh laptop — a fixed sleep can show a false STOPPED).
+#    Poll the status command's own RUNNING/STOPPED verdict (single source of truth — same
+#    collect_status logic the operator sees), so there is no second copy of the freshness rule.
 Start-ScheduledTask -TaskName "LeadSubmitter"
 Write-Host "Starting service and waiting for it to come alive (up to 90s)..."
 $alive = $false
 foreach ($i in 1..18) {
   Start-Sleep -Seconds 5
-  python -m leadsubmitter status --once config.toml | Out-Null
-  if ((python -c "import sys,sqlite3,datetime; d=sqlite3.connect('data/ledger.sqlite3'); r=d.execute(\"select value from service_state where key='last_heartbeat'\").fetchone(); print('1' if r and (datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(r[0])).total_seconds()<120 else '0')") -eq "1") {
-    $alive = $true; break
-  }
+  $out = (python -m leadsubmitter status --once config.toml 2>&1 | Out-String)
+  # case-SENSITIVE: the STOPPED line contains lowercase "running"; only the uppercase flag means alive
+  if ($out -cmatch "RUNNING") { $alive = $true; break }
 }
 python -m leadsubmitter status --once config.toml
 if (-not $alive) { Write-Warning "Service did not report a heartbeat yet - check data\run.log." }
@@ -531,7 +532,8 @@ $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path "$PSScriptRoot\..").Path
 Set-Location $repo
 git pull
-python -m pip install -e . | Out-Null
+python -m pip install -e .
+if ($LASTEXITCODE -ne 0) { throw "pip install failed during update - NOT restarting (old version stays live)." }
 Stop-ScheduledTask -TaskName "LeadSubmitter" -ErrorAction SilentlyContinue
 Start-ScheduledTask -TaskName "LeadSubmitter"
 Write-Host "Updated and restarted. Current status:"
