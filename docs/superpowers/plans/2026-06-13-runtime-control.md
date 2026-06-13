@@ -279,6 +279,8 @@ def resolve_targets(ledger, text: str) -> dict:
     """Parse a re-submit target spec into concrete email_norms.
     Forms: '<email> <email>...' | 'last N' | 'status <name>'. Returns
     {emails: [...], unknown: [...], error: str}."""
+    # Returns display `email` values; these equal `email_norm` by the LeadRecord invariant
+    # (email_norm = email.strip().lower()), and requeue_targets re-normalizes defensively.
     out = {"emails": [], "unknown": [], "error": ""}
     text = (text or "").strip()
     if not text:
@@ -501,6 +503,6 @@ git commit -m "docs: status control panel usage (interactive vs --watch)"
 ## Final verification (after all tasks)
 
 1. `python.exe -m pytest -q 2>&1 | tr -d '\r'` — all pass (≈124 passed: 112 + ~4 Task1 + ~7 Task2; exact number is fine as long as green, 2 deselected).
-2. Manual: `echo -e "m\nr\nlast 1\nyes\nx" | python.exe -m leadsubmitter status config.toml` walks page → re-submit last 1 → confirm → exit without error (operator-run; the re-queue is dedup-safe).
+2. Manual: `echo -e "m\nr\nlast 1\nyes\nx" | python.exe -m leadsubmitter status config.toml` walks page → re-submit last 1 → confirm → then exits cleanly on end-of-input (the trailing `x` is absorbed by the "enter to continue" prompt; the loop returns 0 on EOF). Re-queue is dedup-safe.
 3. Code review (requesting-code-review) against this plan + spec — iterate until ALL GREEN.
 4. Merge `feat/runtime-control` -> `main` (finishing-a-development-branch) and push.
