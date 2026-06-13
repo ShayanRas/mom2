@@ -116,6 +116,7 @@ class Service:
         thread). Submits IMMEDIATELY when a lead is pending and pacing allows —
         randomized gaps apply only BETWEEN consecutive submissions (spec §5)."""
         now = self.clock().astimezone(timezone.utc)
+        self.ledger.set_state("last_heartbeat", now.isoformat())   # liveness for the status tool
         now_local = now.astimezone(ZoneInfo(self.config.timezone))
         self.maybe_send_daily_summary(now_local)
         self._maybe_ingest()

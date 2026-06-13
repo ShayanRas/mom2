@@ -68,3 +68,24 @@ you. **Resume is manual** (operator-in-the-loop): after investigating, run
 ## Known limitations
 - `ImapInboxReader` opens `IMAP4_SSL` without a socket timeout — a stalled IMAP
   connection could hang the submitter thread until the connection drops.
+
+## Deploy on the operator's laptop (always-on)
+
+One-time (you, in an elevated PowerShell):
+  1. git clone the repo on her laptop
+  2. place her `config.toml` and `.env` in the repo root (never committed)
+  3. run:  installer\install.ps1
+     - installs Python/Chrome if missing, registers a Task Scheduler job that
+       starts at logon and restarts on crash, sets power to never-sleep, and
+       creates a "Lead Submitter Status" desktop shortcut.
+
+Check status (either of you): double-click "Lead Submitter Status" on the desktop.
+  - RUNNING = alive; STOPPED = not running. Shows submitted today, queue size,
+    needs-review, and paused state. Refreshes every 10s; close the window to stop watching.
+
+Update later (you): installer\update.ps1   (git pull + restart)
+
+Notes:
+  - Runs whenever the laptop is on; if it sleeps/off, leads queue and submit when it next runs.
+  - Chrome runs off-screen (headful) so it doesn't grab focus.
+  - No auto-logon: after a reboot it starts at the next logon.

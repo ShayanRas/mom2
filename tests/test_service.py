@@ -456,3 +456,13 @@ def test_v2_challenge_is_terminal_no_retry(tmp_path):
     svc.tick()
     assert L.get_status("a@x.com") == LeadStatus.FAILED   # terminal, not requeued
     assert L.is_paused() is True
+
+
+def test_tick_writes_heartbeat(tmp_path):
+    sub = FakeSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary())          # no pending leads
+    assert L.get_state("last_heartbeat") is None
+    svc.tick()                                           # nothing to submit, but must heartbeat
+    hb = L.get_state("last_heartbeat")
+    assert hb is not None
+    assert datetime.fromisoformat(hb) == T               # written from the injected clock (UTC)

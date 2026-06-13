@@ -94,10 +94,61 @@ def run_reconcile(args) -> int:
     return 0
 
 
+def run_status(args) -> int:
+    import os
+    import time as _time
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from .status import collect_status, render_status
+    once = "--once" in args
+    args = [a for a in args if a != "--once"]
+    config_path = args[0] if args else "config.toml"
+    load_env_file()
+    cfg = load_config(Path(config_path))
+    ledger = Ledger(cfg.paths.db_path, tz=cfg.timezone)
+    while True:
+        now = datetime.now(timezone.utc)
+        s = collect_status(ledger, now)
+        local = now.astimezone(ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d %H:%M:%S")
+        text = render_status(s, local)
+        if not once:
+            os.system("cls" if os.name == "nt" else "clear")
+        print(text)
+        if once:
+            return 0
+        _time.sleep(10)
+
+
+def run_selftest(args) -> int:
+    """Install-time check: confirm the Meta token resolves to a Page token and one poll
+    works — WITHOUT submitting anything. Prints PASS/FAIL with a clear reason."""
+    config_path = args[0] if args else "config.toml"
+    load_env_file()
+    cfg = load_config(Path(config_path))
+    if cfg.meta is None or not cfg.meta.access_token:
+        print("[selftest] FAIL - [meta] not configured or META_ACCESS_TOKEN missing in .env")
+        return 1
+    from .metasource import GraphClient, resolve_page_token
+    try:
+        page_token = resolve_page_token(
+            GraphClient(cfg.meta.access_token, cfg.meta.api_version), cfg.meta.page_id)
+        forms = list(GraphClient(page_token, cfg.meta.api_version)
+                     .paginate(f"{cfg.meta.page_id}/leadgen_forms", {"fields": "id"}))
+        print(f"[selftest] PASS - Meta token OK, {len(forms)} lead form(s) reachable.")
+        return 0
+    except Exception as e:                                # noqa: BLE001
+        print(f"[selftest] FAIL - Meta check errored: {e!r}")
+        return 1
+
+
 def main(argv=None):
     argv = list(argv if argv is not None else sys.argv[1:])
     if argv and argv[0] == "reconcile":
         return run_reconcile(argv[1:])
+    if argv and argv[0] == "status":
+        return run_status(argv[1:])
+    if argv and argv[0] == "selftest":
+        return run_selftest(argv[1:])
     probe_mode = "--probe" in argv
     resume_mode = "--resume" in argv
     argv = [a for a in argv if a not in ("--probe", "--resume")]

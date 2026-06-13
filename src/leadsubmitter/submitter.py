@@ -52,7 +52,11 @@ class PatchrightSubmitter:
         self._pw = sync_playwright().start()
         self._ctx = self._pw.chromium.launch_persistent_context(
             self.config.paths.profile_dir, channel="chrome", headless=False,
-            no_viewport=True, args=["--start-maximized"])
+            no_viewport=True,
+            # Headful (real Chrome, real rendering) but parked off-screen so it never
+            # grabs focus on her daily-use laptop. Window placement does not affect the
+            # reCAPTCHA v3 score (validated by a live submit).
+            args=["--window-position=-32000,-32000", "--window-size=1280,800"])
 
     def restart_browser(self):
         self.close()

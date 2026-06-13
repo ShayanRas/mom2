@@ -97,3 +97,24 @@ def test_resume_does_not_build_meta_fetcher(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "_build_fetcher", boom)
     rc = m.main(["--resume", str(cfg)])
     assert rc == 0
+
+
+def test_status_once_prints_dashboard(tmp_path, capsys):
+    cfg = write_config(tmp_path)
+    # seed the ledger the config points at
+    from leadsubmitter.ledger import Ledger
+    from leadsubmitter.models import LeadRecord
+    L = Ledger(tmp_path / "ledger.sqlite3", tz="America/Toronto")
+    L.add_lead(LeadRecord("A", "a@x.com", True))
+    rc = main(["status", "--once", str(cfg)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "LEAD SUBMITTER STATUS" in out
+    assert "In queue (pending) : 1" in out
+
+
+def test_status_once_on_empty_ledger_is_stopped(tmp_path, capsys):
+    cfg = write_config(tmp_path)
+    rc = main(["status", "--once", str(cfg)])
+    assert rc == 0
+    assert "STOPPED" in capsys.readouterr().out
