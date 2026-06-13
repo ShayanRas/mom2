@@ -97,3 +97,65 @@ def render_status(s: dict, now_local_str: str, tz=None, interactive: bool = Fals
     else:
         lines.append("  refreshes every 10s - close this window to stop watching")
     return "\n".join(lines)
+
+
+def resolve_targets(ledger, text: str) -> dict:
+    """Parse a re-submit target spec into concrete email_norms.
+    Forms: '<email> <email>...' | 'last N' | 'status <name>'. Returns
+    {emails: [...], unknown: [...], error: str}."""
+    # Returns display `email` values; these equal `email_norm` by the LeadRecord invariant
+    # (email_norm = email.strip().lower()), and requeue_targets re-normalizes defensively.
+    out = {"emails": [], "unknown": [], "error": ""}
+    text = (text or "").strip()
+    if not text:
+        return out
+    parts = text.split()
+    head = parts[0].lower()
+
+    if head == "last":
+        if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) <= 0:
+            out["error"] = "usage: last <positive number>"
+            return out
+        n = int(parts[1])
+        rows = ledger.db.execute(
+            "SELECT email FROM leads ORDER BY COALESCE(last_attempt, first_seen) DESC, rowid DESC "
+            "LIMIT ?", (n,)).fetchall()
+        out["emails"] = [r["email"] for r in rows]
+        return out
+
+    if head == "status":
+        if len(parts) != 2:
+            out["error"] = "usage: status <name>"
+            return out
+        valid = {s.value for s in LeadStatus}
+        name = parts[1].lower()
+        if name not in valid:
+            out["error"] = f"unknown status '{parts[1]}' (valid: {', '.join(sorted(valid))})"
+            return out
+        rows = ledger.db.execute(
+            "SELECT email FROM leads WHERE status=? ORDER BY COALESCE(last_attempt, first_seen) DESC",
+            (name,)).fetchall()
+        out["emails"] = [r["email"] for r in rows]
+        return out
+
+    # otherwise: treat every token as an email; validate against the ledger by email_norm
+    for tok in parts:
+        norm = tok.strip().lower()
+        row = ledger.db.execute(
+            "SELECT email FROM leads WHERE email_norm=?", (norm,)).fetchone()
+        if row:
+            out["emails"].append(row["email"])
+        else:
+            out["unknown"].append(norm)
+    return out
+
+
+def requeue_targets(ledger, emails) -> int:
+    """Re-queue each lead (by displayed email) to PENDING with a fresh retry budget;
+    record a manual_requeue event. Returns the count re-queued."""
+    n = 0
+    for em in emails:
+        ledger.requeue(em.strip().lower(), reset_attempts=True)
+        ledger.record_event("manual_requeue", "operator re-submit", em.strip().lower())
+        n += 1
+    return n

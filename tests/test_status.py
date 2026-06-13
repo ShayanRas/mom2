@@ -116,3 +116,63 @@ def test_render_interactive_shows_indices_range_and_menu(tmp_path):
     out2 = render_status(s2, "2026-06-13 14:00:00", tz=ZoneInfo("America/Toronto"), interactive=True)
     assert "(16-20 of 20)" in out2
     assert "16)" in out2 and "20)" in out2
+
+
+from leadsubmitter.status import resolve_targets, requeue_targets
+
+
+def test_resolve_targets_by_emails_flags_unknown(tmp_path):
+    L = seed_many(tmp_path, 3)                           # u0,u1,u2@x.com
+    r = resolve_targets(L, "u0@x.com  NOPE@x.com  u2@x.com")
+    assert r["emails"] == ["u0@x.com", "u2@x.com"]
+    assert r["unknown"] == ["nope@x.com"]
+    assert r["error"] == ""
+
+
+def test_resolve_targets_last_n(tmp_path):
+    L = seed_many(tmp_path, 5)                           # all attempted at T; tie-break by rowid desc
+    r = resolve_targets(L, "last 3")
+    assert len(r["emails"]) == 3
+    assert r["error"] == ""
+
+
+def test_resolve_targets_last_n_caps_at_count(tmp_path):
+    L = seed_many(tmp_path, 2)
+    r = resolve_targets(L, "last 10")
+    assert len(r["emails"]) == 2                          # cannot exceed total
+
+
+def test_resolve_targets_by_status(tmp_path):
+    L = seed_many(tmp_path, 3)
+    L.mark_submitted("u1@x.com", Outcome.FORM_ACCEPTED)
+    r = resolve_targets(L, "status submitted")
+    assert r["emails"] == ["u1@x.com"]
+
+
+def test_resolve_targets_invalid_status_errors(tmp_path):
+    L = seed_many(tmp_path, 1)
+    r = resolve_targets(L, "status bogus")
+    assert r["emails"] == [] and "bogus" in r["error"]
+
+
+def test_resolve_targets_blank_or_garbage_is_empty(tmp_path):
+    L = seed_many(tmp_path, 1)
+    assert resolve_targets(L, "")["emails"] == []
+    assert resolve_targets(L, "last")["error"] != ""     # 'last' with no number is an error
+
+
+def test_requeue_targets_sets_pending_resets_attempts_and_counts(tmp_path):
+    L = seed_many(tmp_path, 2)
+    L.mark_submitted("u0@x.com", Outcome.FORM_ACCEPTED)
+    L.mark_failed("u1@x.com", Outcome.REJECTED)
+    assert L.attempts_for("u0@x.com") >= 1
+    n = requeue_targets(L, ["u0@x.com", "u1@x.com"])
+    assert n == 2
+    assert L.get_status("u0@x.com") == LeadStatus.PENDING
+    assert L.get_status("u1@x.com") == LeadStatus.PENDING
+    assert L.attempts_for("u0@x.com") == 0               # fresh retry budget
+    # event recorded
+    ev = L.db.execute("SELECT COUNT(*) c FROM events WHERE kind='manual_requeue'").fetchone()["c"]
+    assert ev == 2
+    # a re-queued lead is now eligible for the daemon
+    assert L.next_pending() is not None
