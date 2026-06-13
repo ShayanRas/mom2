@@ -1,5 +1,13 @@
 # Running 24/7 via Windows Task Scheduler
 
+> The `installer/install.ps1` script now automates everything below (task registration,
+> power settings, status shortcut). This document remains as the manual reference.
+>
+> NOTE: install.ps1 registers the task with -RunLevel **Limited** (normal user), not Highest.
+> Headful Chrome needs the interactive desktop session, NOT admin rights; "highest privileges"
+> can launch a separately-rendered elevated session. If you register the task by hand, prefer
+> Limited / leave "Run with highest privileges" UNchecked.
+
 Goal: start `leadsubmitter` at logon, keep it running, restart on failure.
 
 ## Option A — Task Scheduler GUI
