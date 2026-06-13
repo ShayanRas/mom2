@@ -140,14 +140,34 @@ class Service:
                 LeadRecord(row.first_name, row.email, True, row.source_id))
             if result.outcome == Outcome.FORM_ACCEPTED:
                 self.ledger.mark_submitted(row.email_norm, result.outcome)
-            else:
+            elif result.outcome == Outcome.V2_CHALLENGE:
+                # A visible v2 challenge means the score dropped — fail safe (spec §6/§8).
+                # Terminal: pause the whole service, do NOT retry this lead.
                 self.ledger.mark_failed(row.email_norm, result.outcome, result.detail)
-                if result.outcome == Outcome.V2_CHALLENGE:
-                    # A visible v2 challenge means the score dropped — fail safe (spec §6/§8).
-                    self.ledger.set_paused(True, "v2 challenge appeared")
+                self.ledger.set_paused(True, "v2 challenge appeared")
+                self.notifier.alert(
+                    "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
+                    "Investigate before resuming.")
+            else:
+                # REJECTED / ERROR: retry up to max_attempts (the funnel dedupes by email, so
+                # retrying a lead that secretly DID land is harmless). Each retry is paced by
+                # the stamp set in `finally`. Exhausted -> needs_review (surfaced to operator).
+                attempts = self.ledger.attempts_for(row.email_norm)
+                limit = self.config.pacing.max_attempts
+                if attempts < limit:
+                    self.ledger.requeue(row.email_norm)
+                    self.ledger.record_event(
+                        "retry_scheduled",
+                        f"attempt {attempts}/{limit}: {result.outcome.value}", row.email_norm)
+                else:
+                    self.ledger.mark_failed(row.email_norm, result.outcome, result.detail)
+                    self.ledger._set_status(row.email_norm, LeadStatus.NEEDS_REVIEW)
+                    self.ledger.record_event(
+                        "retry_exhausted",
+                        f"{attempts} attempts, last={result.outcome.value}", row.email_norm)
                     self.notifier.alert(
-                        "PAUSED: a reCAPTCHA v2 challenge appeared — v3 score likely dropped. "
-                        "Investigate before resuming.")
+                        f"Lead {row.email_norm} failed {attempts}x "
+                        f"(last: {result.outcome.value}) -> needs_review.")
         except Exception as e:
             # A raising submit (e.g. broken browser) must still pace, or the next tick
             # drains the NEXT pending lead into ATTEMPTING (queue bleed). Pause after a

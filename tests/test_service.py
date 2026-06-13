@@ -36,7 +36,7 @@ def build(tmp_path, submitter, canary, leads=(), clock=lambda: T, daily_cap=30):
     class Cfg:  # minimal shape used by Service
         timezone = "America/Toronto"
         class pacing: daily_cap=30; min_gap_seconds=60; max_gap_seconds=120; \
-            browser_restart_every=10
+            browser_restart_every=10; max_attempts=3
         class canary: every_n_leads = 2; miss_threshold = 2; confirm_timeout_seconds = 1200; \
             enabled = True
     Cfg.pacing.daily_cap = daily_cap
@@ -413,3 +413,46 @@ def test_canary_disabled_skips_poll_and_probe(tmp_path):
     assert sub.submitted == ["a@x.com", "b@x.com"]
     assert can.polled == 0                       # no IMAP poll
     assert can.sent == 0                         # no canary probe injected into the funnel
+
+
+def test_rejected_lead_retries_then_needs_review(tmp_path):
+    # REJECTED is retried up to max_attempts (3), each paced, then -> needs_review.
+    now = {"t": T}
+    sub = FakeSubmitter(outcome=Outcome.REJECTED)
+    svc, L = build(tmp_path, sub, FakeCanary(), clock=lambda: now["t"],
+                   leads=[LeadRecord("A", "a@x.com", True)])
+    svc.tick()                                        # attempt 1 -> requeue
+    assert L.get_status("a@x.com") == LeadStatus.PENDING
+    now["t"] = T + timedelta(seconds=200); svc.tick() # attempt 2 -> requeue
+    assert L.get_status("a@x.com") == LeadStatus.PENDING
+    now["t"] = T + timedelta(seconds=400); svc.tick() # attempt 3 -> exhausted
+    assert L.get_status("a@x.com") == LeadStatus.NEEDS_REVIEW
+    assert len(sub.submitted) == 3                    # genuinely retried 3 times
+    assert any("needs_review" in a.lower() for a in svc.notifier.alerts)
+
+
+def test_rejected_then_accepted_on_retry_submits(tmp_path):
+    # A transient reject that succeeds on retry ends SUBMITTED, not parked.
+    now = {"t": T}
+    class FlipSubmitter:
+        def __init__(self): self.calls = 0; self.submitted = []
+        def submit(self, lead):
+            self.calls += 1; self.submitted.append(lead.email_norm)
+            oc = Outcome.REJECTED if self.calls == 1 else Outcome.FORM_ACCEPTED
+            return SubmitResult(outcome=oc, final_url="https://x/thankyou")
+        def close(self): pass
+    sub = FlipSubmitter()
+    svc, L = build(tmp_path, sub, FakeCanary(), clock=lambda: now["t"],
+                   leads=[LeadRecord("A", "a@x.com", True)])
+    svc.tick()                                        # reject -> requeue
+    assert L.get_status("a@x.com") == LeadStatus.PENDING
+    now["t"] = T + timedelta(seconds=200); svc.tick() # accepted
+    assert L.get_status("a@x.com") == LeadStatus.SUBMITTED
+
+
+def test_v2_challenge_is_terminal_no_retry(tmp_path):
+    sub = FakeSubmitter(outcome=Outcome.V2_CHALLENGE)
+    svc, L = build(tmp_path, sub, FakeCanary(), leads=[LeadRecord("A", "a@x.com", True)])
+    svc.tick()
+    assert L.get_status("a@x.com") == LeadStatus.FAILED   # terminal, not requeued
+    assert L.is_paused() is True
