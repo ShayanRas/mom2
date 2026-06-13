@@ -37,7 +37,8 @@ def build(tmp_path, submitter, canary, leads=(), clock=lambda: T, daily_cap=30):
         timezone = "America/Toronto"
         class pacing: daily_cap=30; min_gap_seconds=60; max_gap_seconds=120; \
             browser_restart_every=10
-        class canary: every_n_leads = 2; miss_threshold = 2; confirm_timeout_seconds = 1200
+        class canary: every_n_leads = 2; miss_threshold = 2; confirm_timeout_seconds = 1200; \
+            enabled = True
     Cfg.pacing.daily_cap = daily_cap
     svc = Service(config=Cfg, ledger=L, leadsource=None, submitter=submitter,
                   canary=canary, notifier=_Recorder(), clock=clock,
@@ -394,3 +395,21 @@ def test_loop_thread_survives_exceptions_and_alerts_once_per_streak(tmp_path):
     lt.join(5)
     assert len(calls) >= 3                            # kept ticking after the exceptions
     assert len([a for a in rec.alerts if "boom" in a]) == 1   # one alert per error streak
+
+
+def test_canary_disabled_skips_poll_and_probe(tmp_path):
+    # enabled=False (bring-up before the catch-all mailbox exists): no IMAP poll, and no
+    # canary probes are submitted even after every_n_leads real submits.
+    sub = FakeSubmitter()
+    can = FakeCanary()
+    svc, L = build(tmp_path, sub, can,
+                   leads=[LeadRecord("A", "a@x.com", True), LeadRecord("B", "b@x.com", True)])
+    svc.config.canary.enabled = False
+    now = {"t": T}
+    svc.clock = lambda: now["t"]
+    svc.tick()                                   # submit A
+    now["t"] = T + timedelta(seconds=121)
+    svc.tick()                                   # submit B (every_n_leads=2 reached)
+    assert sub.submitted == ["a@x.com", "b@x.com"]
+    assert can.polled == 0                       # no IMAP poll
+    assert can.sent == 0                         # no canary probe injected into the funnel

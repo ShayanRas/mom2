@@ -180,16 +180,20 @@ class Service:
         # Canary cadence uses an in-memory counter (resets on restart — an accepted
         # simplification; at worst it advances/delays one probe after a rare restart).
         # Only reached on non-raising attempts: a raise never advances the cadence.
-        self._submits_since_canary += 1
-        if self._submits_since_canary >= self.config.canary.every_n_leads:
-            self._submits_since_canary = 0
-            self.canary.send_probe()
+        if self.config.canary.enabled:
+            self._submits_since_canary += 1
+            if self._submits_since_canary >= self.config.canary.every_n_leads:
+                self._submits_since_canary = 0
+                self.canary.send_probe()
 
     def _pacing_allows(self, now) -> bool:
         stamp = self.ledger.get_state("next_allowed_submit_at")
         return (not stamp) or now >= datetime.fromisoformat(stamp)
 
     def _maybe_poll_canary(self, now):
+        if not self.config.canary.enabled:
+            return                          # canary monitoring disabled (e.g. bring-up before
+                                            # the catch-all mailbox exists) — no IMAP, no probes
         if (self._last_canary_poll
                 and (now - self._last_canary_poll).total_seconds() < CANARY_POLL_SECONDS):
             return

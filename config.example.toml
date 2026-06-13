@@ -27,6 +27,7 @@ initial_lookback_days = 5          # on first run, only submit leads from the la
 # non-expiring Page token it needs.
 
 [canary]
+enabled = true                     # false = run WITHOUT silent-drop monitoring (bring-up only)
 domain = "canary.yourdomain.com"   # catch-all -> one inbox; PLAIN local-parts only
 sender_match = "baharehvajed.com"  # funnel sender (info@baharehvajed.com — note .com)
 confirm_timeout_seconds = 1200     # ~20 min; measure real funnel latency and tune
