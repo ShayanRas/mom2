@@ -115,6 +115,22 @@ class Ledger:
         self._set_status(email_norm, LeadStatus.FAILED, outcome=outcome)
         self.record_event("submit_failed", detail, email_norm)
 
+    def attempts_for(self, email_norm: str) -> int:
+        r = self.db.execute("SELECT attempts FROM leads WHERE email_norm=?",
+                            (email_norm,)).fetchone()
+        return r["attempts"] if r else 0
+
+    def requeue(self, email_norm: str, reset_attempts: bool = False):
+        """Put a lead back to PENDING for another paced attempt. attempts is preserved so
+        retries stay bounded (reset_attempts=True gives a manual re-queue a fresh budget)."""
+        if reset_attempts:
+            self.db.execute(
+                "UPDATE leads SET status=?, outcome=NULL, attempts=0 WHERE email_norm=?",
+                (LeadStatus.PENDING.value, email_norm))
+            self.db.commit()
+        else:
+            self._set_status(email_norm, LeadStatus.PENDING)
+
     def recover_attempting(self) -> List[str]:
         rows = self.db.execute("SELECT email_norm FROM leads WHERE status=?",
                                (LeadStatus.ATTEMPTING.value,)).fetchall()

@@ -15,6 +15,7 @@ daily_cap = 30
 min_gap_seconds = 120              # human gap between leads
 max_gap_seconds = 300
 browser_restart_every = 10         # restart Chrome every N submits
+max_attempts = 3                   # retry a failed lead up to N times, then -> needs_review
 
 [meta]
 page_id = "YOUR_FACEBOOK_PAGE_ID"  # numeric Page ID (token's /me/accounts shows it)

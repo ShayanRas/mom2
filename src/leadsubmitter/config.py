@@ -21,6 +21,7 @@ class Pacing:
     min_gap_seconds: int
     max_gap_seconds: int
     browser_restart_every: int
+    max_attempts: int = 3           # total submit tries per lead before -> needs_review
 
 
 @dataclass
@@ -113,7 +114,7 @@ def load_config(path: Path) -> Config:
         paths=Paths(p["leads_dir"], p["processed_dir"], p["db_path"], p["profile_dir"],
                     meta_raw_dir=p.get("meta_raw_dir", "data/meta_raw")),
         pacing=Pacing(pac["daily_cap"], pac["min_gap_seconds"], pac["max_gap_seconds"],
-                      pac["browser_restart_every"]),
+                      pac["browser_restart_every"], max_attempts=pac.get("max_attempts", 3)),
         canary=CanaryCfg(
             domain=can["domain"], sender_match=can["sender_match"],
             confirm_timeout_seconds=can["confirm_timeout_seconds"],
