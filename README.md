@@ -79,9 +79,13 @@ One-time (you, in an elevated PowerShell):
        starts at logon and restarts on crash, sets power to never-sleep, and
        creates a "Lead Submitter Status" desktop shortcut.
 
-Check status (either of you): double-click "Lead Submitter Status" on the desktop.
-  - RUNNING = alive; STOPPED = not running. Shows submitted today, queue size,
-    needs-review, and paused state. Refreshes every 10s; close the window to stop watching.
+Check status / control (you, in a terminal):  python -m leadsubmitter status config.toml
+  - interactive panel: [Enter] refresh, [m] more (page the list), [r] re-submit, [x] exit
+  - re-submit picks targets at runtime: emails, "last N", or "status <name>" (e.g. needs_review),
+    always shown + confirmed before it re-queues; the running service then re-submits them.
+
+Bahareh's "Lead Submitter Status" desktop shortcut opens the passive auto-refresh view
+(`status --watch`) - read-only, nothing to click.
 
 Update later (you): installer\update.ps1   (git pull + restart)
 
