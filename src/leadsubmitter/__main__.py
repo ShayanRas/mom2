@@ -99,24 +99,91 @@ def run_status(args) -> int:
     import time as _time
     from datetime import datetime, timezone
     from zoneinfo import ZoneInfo
-    from .status import collect_status, render_status
+    from .status import (collect_status, render_status, resolve_targets, requeue_targets)
     once = "--once" in args
-    args = [a for a in args if a != "--once"]
+    watch = "--watch" in args
+    args = [a for a in args if a not in ("--once", "--watch")]
     config_path = args[0] if args else "config.toml"
     load_env_file()
     cfg = load_config(Path(config_path))
     ledger = Ledger(cfg.paths.db_path, tz=cfg.timezone)
-    while True:
+    tz = ZoneInfo(cfg.timezone)
+
+    def snapshot(offset=0, interactive=False):
         now = datetime.now(timezone.utc)
-        s = collect_status(ledger, now)
-        local = now.astimezone(ZoneInfo(cfg.timezone)).strftime("%Y-%m-%d %H:%M:%S")
-        text = render_status(s, local)
-        if not once:
-            os.system("cls" if os.name == "nt" else "clear")
+        s = collect_status(ledger, now, recent_offset=offset)
+        local = now.astimezone(tz).strftime("%Y-%m-%d %H:%M:%S")
+        return render_status(s, local, tz=tz, interactive=interactive), s
+
+    # --once: one snapshot
+    if once:
+        text, _ = snapshot()
         print(text)
-        if once:
+        return 0
+
+    # --watch: passive auto-refresh (Bahareh's desktop shortcut)
+    if watch:
+        while True:
+            text, _ = snapshot()
+            os.system("cls" if os.name == "nt" else "clear")
+            print(text)
+            _time.sleep(10)
+
+    # default: interactive control panel
+    offset = 0
+    while True:
+        text, s = snapshot(offset=offset, interactive=True)
+        os.system("cls" if os.name == "nt" else "clear")
+        print(text)
+        try:
+            cmd = input("  > ").strip()
+        except (EOFError, KeyboardInterrupt):
             return 0
-        _time.sleep(10)
+        low = cmd.lower()
+        if low in ("x", "q", "quit", "exit"):
+            return 0
+        if low == "m":
+            offset += 15
+            if offset >= s["total_leads"]:
+                offset = 0
+            continue
+        if low == "r":
+            _interactive_resubmit(ledger, resolve_targets, requeue_targets)
+            continue
+        # Enter / anything else -> refresh
+        continue
+
+
+def _interactive_resubmit(ledger, resolve_targets, requeue_targets):
+    print("  Re-submit which?")
+    print("    - emails:   space-separated   (e.g. a@x.com b@y.com)")
+    print("    - last N:   e.g.  last 5")
+    print("    - a status: e.g.  status needs_review")
+    print("    - blank to cancel")
+    try:
+        spec = input("  > ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if not spec:
+        return
+    r = resolve_targets(ledger, spec)
+    if r["error"]:
+        print("  ! " + r["error"]); input("  (enter to continue) "); return
+    if r["unknown"]:
+        print("  ! not found (skipped): " + ", ".join(r["unknown"]))
+    if not r["emails"]:
+        print("  nothing to re-submit."); input("  (enter to continue) "); return
+    print(f"  These {len(r['emails'])} lead(s) will be re-queued:")
+    print("    " + ", ".join(r["emails"][:20]) + (" ..." if len(r["emails"]) > 20 else ""))
+    try:
+        confirm = input("  Type 'yes' to confirm: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if confirm != "yes":
+        print("  cancelled."); input("  (enter to continue) "); return
+    n = requeue_targets(ledger, r["emails"])
+    print(f"  Re-queued {n} lead(s). The service will re-submit them shortly.")
+    input("  (enter to continue) ")
 
 
 def run_selftest(args) -> int:
