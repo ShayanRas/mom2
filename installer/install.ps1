@@ -55,8 +55,13 @@ python -m pip install -e .
 python -m leadsubmitter selftest config.toml
 if ($LASTEXITCODE -ne 0) { throw "selftest failed - fix config/.env before continuing." }
 
-# 5. Task Scheduler job: auto-start at logon, restart on crash, never time out
-$action  = New-ScheduledTaskAction -Execute "$repo\installer\run.bat"
+# 5. Task Scheduler job: auto-start at logon, restart on crash, never time out.
+#    Launch via wscript + run_hidden.vbs (NOT run.bat directly) so there is NO visible console
+#    window for a non-technical operator to accidentally close. wscript waits on the daemon and
+#    propagates its exit code, so restart-on-crash still works. Chrome is already off-screen,
+#    so with the console hidden the operator sees nothing but the Status window.
+$action  = New-ScheduledTaskAction -Execute "wscript.exe" `
+  -Argument "`"$repo\installer\run_hidden.vbs`""
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
   -DontStopOnIdleEnd -ExecutionTimeLimit ([TimeSpan]::Zero) `
