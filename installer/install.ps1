@@ -4,6 +4,18 @@ $repo = (Resolve-Path "$PSScriptRoot\..").Path
 Set-Location $repo
 Write-Host "Repo: $repo"
 
+# 0. Require elevation UP FRONT. Both Register-ScheduledTask (writes the system task store at
+#    C:\Windows\System32\Tasks) and powercfg /change (edits the active power scheme) are
+#    admin-only. Without this guard the script gets halfway - pip install, selftest - then
+#    Register-ScheduledTask fails with a non-terminating "Access is denied" CimException that
+#    $ErrorActionPreference does NOT convert to a stop, so a false "registered" message prints
+#    and Start-ScheduledTask then can't find the task. Fail clearly instead.
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
+           ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+  throw "install.ps1 must run ELEVATED. Close this window, right-click PowerShell -> 'Run as administrator', then: cd '$repo'; .\installer\install.ps1"
+}
+
 # 1. Prerequisites (Python + Chrome) via winget if missing.
 #    winget does NOT refresh the current shell's PATH, so re-read it after each install,
 #    and fail loudly (don't silently abort mid-script) if python still isn't visible.
@@ -52,7 +64,12 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 # -RunLevel Limited (normal user): headful Chrome needs the interactive desktop SESSION,
 # not admin. Highest can spawn a separately-rendered elevated session - wrong for our case.
 Register-ScheduledTask -TaskName "LeadSubmitter" -Action $action -Trigger $trigger `
-  -Settings $settings -RunLevel Limited -Force | Out-Null
+  -Settings $settings -RunLevel Limited -Force -ErrorAction Stop | Out-Null
+# Verify it actually landed: Register-ScheduledTask can emit a non-terminating CimException
+# (e.g. group policy / antivirus blocking the task store), so don't trust the call returning.
+if (-not (Get-ScheduledTask -TaskName "LeadSubmitter" -ErrorAction SilentlyContinue)) {
+  throw "Register-ScheduledTask did not create the 'LeadSubmitter' task (no task found afterward). Re-run elevated; if it persists, a group policy or antivirus is blocking Task Scheduler."
+}
 Write-Host "Scheduled task 'LeadSubmitter' registered (starts at logon, restarts on crash)."
 
 # 6. Power (on AC): never sleep, screen-off allowed (harmless for headful Chrome), disk never off,
