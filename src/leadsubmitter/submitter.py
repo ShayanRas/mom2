@@ -45,18 +45,32 @@ class PatchrightSubmitter:
         self._ctx = None
         self._submits_since_restart = 0
 
-    def _ensure_browser(self):
-        if self._ctx is not None:
-            return
+    def _launch_ctx(self):
+        """Start Playwright and open the persistent Chrome context. Isolated so the
+        self-heal logic in _ensure_browser is testable without a real browser."""
         from patchright.sync_api import sync_playwright
-        self._pw = sync_playwright().start()
-        self._ctx = self._pw.chromium.launch_persistent_context(
+        pw = sync_playwright().start()
+        ctx = pw.chromium.launch_persistent_context(
             self.config.paths.profile_dir, channel="chrome", headless=False,
             no_viewport=True,
             # Headful (real Chrome, real rendering) but parked off-screen so it never
             # grabs focus on her daily-use laptop. Window placement does not affect the
             # reCAPTCHA v3 score (validated by a live submit).
             args=["--window-position=-32000,-32000", "--window-size=1280,800"])
+        return pw, ctx
+
+    def _ensure_browser(self):
+        # A non-None handle is NOT proof the browser is alive: if Chrome dies
+        # externally (crash, Chrome self-update relaunch, the off-screen window
+        # closed, or a 2nd daemon stealing the profile lock) the context is closed
+        # but _ctx stays truthy. Without this liveness check the old guard skipped
+        # relaunch, every tick raised on the dead handle at new_page(), and 3 in a
+        # row tripped the auto-pause. Check is_closed() and rebuild from scratch.
+        if self._ctx is not None and not self._ctx.is_closed():
+            return
+        if self._ctx is not None:
+            self.close()            # tear down the dead handle (resets _ctx/_pw to None)
+        self._pw, self._ctx = self._launch_ctx()
 
     def restart_browser(self):
         self.close()
